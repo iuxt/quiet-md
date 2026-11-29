@@ -42,12 +42,12 @@ click 674 69
 wait 300
 check-tabs plus
 key cmd-t
-key cmd-shift-w
+key cmd-w
 check-tabs plus
 key ctrl-shift-tab
 key ctrl-tab
 check-tabs plus
-key cmd-shift-w
+key cmd-w
 key ctrl-shift-tab
 wait 300
 check-tabs undo
@@ -58,17 +58,19 @@ check-tabs peer
 check-tabs conflict-prepare
 key cmd-t
 check-tabs conflict
-key cmd-shift-w
+key cmd-w
 check-tabs replace
-key cmd-shift-w
+key cmd-w
 check-tabs single
 shot single-tab
 key cmd-t
 wait 300
 click 455 255
 check-tabs recent
-key cmd-shift-w
-key cmd-shift-w
+key cmd-w
+key cmd-w
+check-tabs home
+key cmd-w
 check-tabs home
 """)
 run = work / "run"
@@ -76,18 +78,19 @@ subprocess.run([sys.executable, str(here / "run.py"), str(script), str(source), 
                check=True, timeout=60, env=dict(os.environ, FDL_NOBLINK="1"))
 log = (run / "log").read_text()
 assert "panicked" not in log, log
-for phase in ["startup", "prepare", "blank", "second", "plus", "undo", "peer", "conflict-prepare", "conflict", "replace", "single", "recent", "home"]:
+for phase in ["startup", "prepare", "blank", "second", "plus", "undo", "peer", "conflict-prepare", "conflict", "replace", "single", "recent"]:
     assert f"tabs: {phase} checked" in log, log
+assert log.count("tabs: home checked") == 2, log
 
 empty = work / "empty"
 (empty / ".quiet").mkdir(parents=True)
 (empty / ".quiet/preferences.json").write_text(preferences)
 (empty / "quiet.json").write_text('{"version":2,"folders":[],"notes":[],"trash":[]}')
 empty_script = work / "empty-steps.txt"
-empty_script.write_text("wait 650\ncheck-tabs empty\nshot empty-tab\n")
+empty_script.write_text("wait 650\ncheck-tabs empty\nshot empty-tab\nkey cmd-w\ncheck-tabs home\nkey cmd-t\ncheck-tabs empty\n")
 empty_run = work / "empty-run"
 subprocess.run([sys.executable, str(here / "run.py"), str(empty_script), str(empty), str(empty_run)],
                check=True, timeout=30, env=dict(os.environ, FDL_NOBLINK="1"))
 empty_log = (empty_run / "log").read_text()
-assert "tabs: empty checked" in empty_log and "panicked" not in empty_log, empty_log
+assert empty_log.count("tabs: empty checked") == 2 and "tabs: home checked" in empty_log and "panicked" not in empty_log, empty_log
 print(f"Tabs checks passed: {run}")

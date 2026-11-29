@@ -351,12 +351,18 @@ pub(crate) fn check_tabs(phase: &str, cx: &mut App) {
     let main = *windows.iter().find(|w| w.update(cx, |w, _, _| !w.quick_note).unwrap_or(false)).unwrap();
     let mut store = cx.global::<SharedStore>().clone();
     let entries = store.list();
-    if phase == "empty" {
-        assert!(entries.is_empty());
+    if matches!(phase, "empty" | "home") {
         main.update(cx, |w, _, _| {
-            assert_eq!(w.view, View::NewTab);
-            assert!(w.tabs.selected_is_blank() && w.shows_document_tabs());
-            assert_eq!(w.tabs.items.len(), 1);
+            if phase == "empty" {
+                assert!(entries.is_empty());
+                assert_eq!(w.view, View::NewTab);
+                assert!(w.tabs.selected_is_blank());
+                assert_eq!(w.tabs.items.len(), 1);
+            } else {
+                assert_eq!(w.view, View::Home);
+                assert!(w.tabs.items.is_empty() && w.tabs.selected.is_none());
+            }
+            assert!(w.shows_document_tabs());
             assert!(w.current.is_none() && w.editor.is_none() && !w.search_open);
         }).unwrap();
         eprintln!("tabs: {phase} checked");
@@ -482,10 +488,6 @@ pub(crate) fn check_tabs(phase: &str, cx: &mut App) {
                 assert_eq!(current.as_ref(), Some(b));
                 assert_eq!(count, 2);
                 assert!(w.tabs.get(a).is_some() && w.tabs.selected_document() == Some(b));
-            }
-            "home" => {
-                assert_eq!(w.view, View::Home);
-                assert!(current.is_none() && count == 0 && w.shows_document_tabs());
             }
             _ => panic!("unknown tabs check {phase}"),
         }

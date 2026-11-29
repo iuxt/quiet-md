@@ -164,7 +164,7 @@ fn main() {
     let incoming = local_files::Incoming::from_args();
     let urls = incoming.clone();
     app.on_open_urls(move |u| urls.push_urls(u));
-    // macOS keeps running after ⌘W closes the last window (quick notes stay
+    // macOS keeps running after the last window closes (quick notes stay
     // available); clicking the Dock icon then brings the main window back.
     app.on_reopen(|cx| if cx.windows().is_empty() && !onboarding::pending() { open_main_window(false, None, cx); });
     app.run(move |cx: &mut App| {
