@@ -277,7 +277,7 @@ impl Page {
             Page::Appearance => tr("外观", "Appearance"),
             Page::Shortcuts => tr("快捷键", "Shortcuts"),
             Page::Library => tr("文档库", "Documents"),
-            Page::Git => tr("Git 备份与同步", "Git backup and sync"),
+            Page::Git => "Git",
             Page::About => tr("关于", "About"),
         }
     }
@@ -287,7 +287,7 @@ impl Page {
             Page::Appearance => "palette",
             Page::Shortcuts => "keyboard",
             Page::Library => "storage",
-            Page::Git => "storage",
+            Page::Git => "git-branch",
             Page::About => "info",
         }
     }
