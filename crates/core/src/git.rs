@@ -11,9 +11,11 @@ mod transport;
 mod changes;
 mod settings;
 mod staging;
+mod sync;
 pub use changes::ChangePreview;
 pub use lfs::Pointer;
 pub(crate) use staging::CommitScope;
+pub use sync::CommitAndPush;
 #[cfg(test)] mod tests;
 
 pub const MANIFEST: &str = crate::manifest::FILE;
@@ -345,7 +347,9 @@ impl LibraryRepo {
         let pointers = self.pointers(Some(commit.id()), &head)?;
         lfs::Lfs::new(self.repo.path()).transfer(&config, &self.repo.config()?, &pointers, true, auth)?;
         let mut remote = self.remote(&config)?;
-        let mut options = git2::PushOptions::new(); options.remote_callbacks(callbacks(auth, &config));
+        let mut callbacks = callbacks(auth, &config);
+        callbacks.push_update_reference(|_, status| status.map_or(Ok(()), |status| Err(git2::Error::from_str(status))));
+        let mut options = git2::PushOptions::new(); options.remote_callbacks(callbacks);
         remote.push(&[&format!("{}:refs/heads/{}", commit.id(), config.branch)], Some(&mut options))?;
         Ok(())
     }
@@ -374,19 +378,19 @@ impl LibraryRepo {
         let config = self.config()?;
         if config.auto_pull_minutes == 0 || config.remote.is_empty() || !self.ready_to_pull()? { return Ok(None) }
         validate_remote(&config.remote)?;
-        let branch = format!("refs/heads/{}", config.branch);
-        let target = {
-            let mut remote = self.remote(&config)?;
-            let mut options = git2::FetchOptions::new(); options.remote_callbacks(callbacks(auth, &config));
-            // The scheduled download can run alongside a manual fetch. Read
-            // its own remote advertisement without writing tracking refs.
-            remote.download(&[&branch], Some(&mut options))?;
-            let oid = remote.list()?.iter().find(|head| head.name() == branch).map(|head| head.oid());
-            remote.disconnect()?;
-            oid
-        };
-        let Some(target) = target else { return Ok(None) };
+        let Some(target) = self.download_branch(&config, auth)? else { return Ok(None) };
         self.prepare_pull(config, self.repo.find_commit(target)?, auth, false)
+    }
+
+    fn download_branch(&self, config: &Config, auth: &Auth) -> Result<Option<Oid>> {
+        let branch = format!("refs/heads/{}", config.branch);
+        let mut remote = self.remote(config)?;
+        let mut options = git2::FetchOptions::new(); options.remote_callbacks(callbacks(auth, config));
+        // Read this connection's advertisement without racing other tracking-ref updates.
+        remote.download(&[&branch], Some(&mut options))?;
+        let oid = remote.list()?.iter().find(|head| head.name() == branch).map(|head| head.oid());
+        remote.disconnect()?;
+        Ok(oid)
     }
 
     fn head_oid(&self) -> Oid {
@@ -403,16 +407,26 @@ impl LibraryRepo {
         let tree = target.tree()?;
         let files = tree_files(&self.repo, &tree)?;
         validate_library_tree(&self.repo, &files, cloning)?;
-        let pointers = self.pointers(Some(target.id()), &tree)?;
-        let lfs = lfs::Lfs::new(self.repo.path());
-        lfs.transfer(&config, &self.repo.config()?, &pointers, false, auth)?;
+        let lfs = self.download_assets(&config, auth, &target)?;
         let mut content = BTreeMap::new();
         for (path, oid) in files {
-            let blob = self.repo.find_blob(oid)?;
-            let bytes = if is_asset_path(&path) { lfs.read(&Pointer::parse(blob.content())?.context("图片缺少 LFS 指针")?)? } else { blob.content().to_vec() };
+            let bytes = self.checkout_bytes(&lfs, &path, oid)?;
             content.insert(path, bytes);
         }
         Ok(Some(PreparedPull { root: self.root.clone(), config, previous, target: target.id(), content }))
+    }
+
+    fn download_assets(&self, config: &Config, auth: &Auth, target: &git2::Commit<'_>) -> Result<lfs::Lfs> {
+        let pointers = self.pointers(Some(target.id()), &target.tree()?)?;
+        let lfs = lfs::Lfs::new(self.repo.path());
+        lfs.transfer(config, &self.repo.config()?, &pointers, false, auth)?;
+        Ok(lfs)
+    }
+
+    fn checkout_bytes(&self, lfs: &lfs::Lfs, path: &str, oid: Oid) -> Result<Vec<u8>> {
+        let blob = self.repo.find_blob(oid)?;
+        if is_asset_path(path) { lfs.read(&Pointer::parse(blob.content())?.context("图片缺少 LFS 指针")?) }
+        else { Ok(blob.content().to_vec()) }
     }
 
     pub(crate) fn apply_auto_pull(&self, pull: PreparedPull) -> Result<bool> {
@@ -522,48 +536,67 @@ impl LibraryRepo {
     }
 
     fn apply(&self, content: &BTreeMap<String, Vec<u8>>, tree: &git2::Tree<'_>, target: Oid, branch: &str, previous: Oid) -> Result<()> {
+        let mut updates: BTreeMap<_, _> = self.files()?.into_iter().map(|path| (path, None)).collect();
+        updates.extend(content.iter().map(|(path, bytes)| (path.clone(), Some(bytes.as_slice()))));
+        self.apply_updates(&updates, tree, target, branch, previous, "Quiet.md: fast-forward")
+    }
+
+    fn apply_updates(&self, updates: &BTreeMap<String, Option<&[u8]>>, tree: &git2::Tree<'_>, target: Oid, branch: &str, previous: Oid, reflog: &str) -> Result<()> {
         let reference = format!("refs/heads/{branch}");
         let index_path = self.repo.path().join("index");
-        let old_index = std::fs::read(&index_path).ok();
+        let old_index = match std::fs::read(&index_path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
         let current = self.files()?;
-        let all: BTreeSet<_> = current.iter().cloned().chain(content.keys().cloned()).collect();
         let backup = self.repo.path().join(format!("quiet-apply-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&backup)?;
         let mut existed = BTreeSet::new();
-        for path in &all {
-            let file = safe_path(&self.root, path)?;
-            if !current.contains(path) { ensure!(!file.exists(), "远端文件与未跟踪文件同名：{path}"); }
-            if file.exists() {
-                let copy = backup.join(path); std::fs::create_dir_all(copy.parent().unwrap())?;
-                std::fs::copy(file, copy)?; existed.insert(path.clone());
-            }
-        }
+        let mut written = Vec::new();
+        let mut index_written = false;
         let result = (|| -> Result<()> {
-            for path in &all {
+            for path in updates.keys() {
                 let file = safe_path(&self.root, path)?;
-                if let Some(bytes) = content.get(path) {
+                if file.exists() {
+                    ensure!(current.contains(path), "远端文件与未跟踪文件同名：{path}");
+                    let copy = backup.join(path); std::fs::create_dir_all(copy.parent().unwrap())?;
+                    std::fs::copy(file, copy)?; existed.insert(path);
+                }
+            }
+            for (path, bytes) in updates {
+                let file = safe_path(&self.root, path)?;
+                if let Some(bytes) = bytes {
                     std::fs::create_dir_all(file.parent().unwrap())?;
-                    crate::store::write_atomic(&file, bytes)?;
-                } else if file.exists() { std::fs::remove_file(file)?; }
+                    crate::store::write_atomic_after(&file, bytes, || {
+                        ensure!(existed.contains(path) || !file.exists(), "远端文件与未跟踪文件同名：{path}");
+                        // A directory fsync can fail after the new file is already in place.
+                        written.push(path);
+                        Ok(())
+                    })?;
+                } else if existed.contains(path) { std::fs::remove_file(file)?; written.push(path); }
             }
             let mut index = self.repo.index()?; index.read_tree(tree)?; index.write()?;
-            self.repo.reference_matching(&reference, target, true, previous, "Quiet.md: fast-forward")?;
+            index_written = true;
+            self.repo.reference_matching(&reference, target, true, previous, reflog)?;
             Ok(())
         })();
         if let Err(error) = result {
             let mut rollback = true;
-            for path in &all {
+            for path in written.into_iter().rev() {
                 let file = self.root.join(path);
                 if existed.contains(path) { rollback &= std::fs::copy(backup.join(path), file).is_ok(); }
                 else if file.exists() { rollback &= std::fs::remove_file(file).is_ok(); }
             }
-            match &old_index {
-                Some(bytes) => rollback &= crate::store::write_atomic(&index_path, bytes).is_ok(),
-                None if index_path.exists() => rollback &= std::fs::remove_file(&index_path).is_ok(),
-                _ => {},
+            if index_written {
+                match &old_index {
+                    Some(bytes) => rollback &= crate::store::write_atomic(&index_path, bytes).is_ok(),
+                    None if index_path.exists() => rollback &= std::fs::remove_file(&index_path).is_ok(),
+                    _ => {},
+                }
             }
-            if rollback { let _ = std::fs::remove_dir_all(&backup); }
-            return Err(error.context(format!("拉取应用失败；恢复备份位置：{}", backup.display())));
+            if rollback { let _ = std::fs::remove_dir_all(&backup); return Err(error); }
+            return Err(error.context(format!("同步应用失败，恢复备份位置：{}", backup.display())));
         }
         let _ = std::fs::remove_dir_all(backup);
         Ok(())

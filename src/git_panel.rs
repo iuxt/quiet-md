@@ -142,6 +142,8 @@ impl Workspace {
         let busy = self.store.file_task_busy() || self.tree_writes_pending();
         let has_changes = status.is_some_and(|s| !s.changes.is_empty());
         let can_commit = has_changes && !busy;
+        let has_remote = status.is_some_and(|s| !s.remote.is_empty());
+        let can_commit_and_push = !busy && status.is_some_and(|s| has_changes || s.head.is_some());
         let mut files = div().id("git-files").flex_1().min_h_0().overflow_y_scroll().p(px(8.));
         if let Some(status) = status {
             for (i, change) in status.visible_changes().enumerate() {
@@ -227,7 +229,10 @@ impl Workspace {
                 .child(div().px(px(9.)).py(px(7.)).border_1().border_color(Theme::line_border()).rounded(px(6.)).child(p.message.clone()))
                 .child(ui::primary_button("git-panel-commit", if staged > 0 { tr("提交已暂存变更", "Commit staged changes") } else { tr("提交本地变更", "Commit local changes") })
                     .when(!can_commit, |d| d.opacity(0.45))
-                    .when(can_commit, |d| d.on_click(cx.listener(|w, _, window, cx| w.git_action(Action::Commit, window, cx))))));
+                    .when(can_commit, |d| d.on_click(cx.listener(|w, _, window, cx| w.git_action(Action::Commit, window, cx)))))
+                .when(has_remote, |d| d.child(ui::secondary_button("git-panel-commit-and-push", tr("提交并推送", "Commit and push"))
+                    .when(!can_commit_and_push, |d| d.opacity(0.45))
+                    .when(can_commit_and_push, |d| d.on_click(cx.listener(|w, _, window, cx| w.git_action(Action::CommitAndPush, window, cx)))))));
         let mut diff = div().flex_1().min_w_0().h_full().flex().flex_col();
         if let Some(preview) = &p.preview {
             let rows = if p.source { preview.source.as_ref().unwrap_or(&preview.text) } else { preview.formatted.as_ref().unwrap_or(&preview.text) };

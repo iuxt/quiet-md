@@ -66,6 +66,9 @@ with tempfile.TemporaryDirectory(prefix="quiet-ssh-lfs-") as directory:
                 result = []
                 for pointer in body["objects"]:
                     oid = pointer["oid"]
+                    if not upload and oid not in objects:
+                        result.append(dict(pointer, error={"code": 404, "message": "Missing object"}))
+                        continue
                     actions = {} if upload and oid in objects else {
                         "upload" if upload else "download": {"href": f"{endpoint}/objects/{oid}"}}
                     if upload and actions:
@@ -185,7 +188,7 @@ with tempfile.TemporaryDirectory(prefix="quiet-ssh-lfs-") as directory:
         subprocess.run(["cargo", "test", "--release", "--locked", "-p", "fdl_core", "ssh_push_clone_pull_with_self_signed_lfs", "--", "--ignored", "--nocapture"],
                        cwd=repo, env=env, check=True, timeout=180)
         assert "upload" in operations and "download" in operations and "verify" in operations, operations
-        print("SSH clone/push/pull and LFS upload/verify/download with ECDSA-SHA512 TLS passed")
+        print("SSH clone/push/pull/sync and LFS upload/verify/download with ECDSA-SHA512 TLS passed")
     finally:
         listener.close()
         http.shutdown()

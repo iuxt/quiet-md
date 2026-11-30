@@ -28,11 +28,30 @@ impl Store {
     pub fn git_commit_restoring(&mut self, message: &str, restored: &mut BTreeSet<String>) -> Result<Option<String>> {
         let _lock = self.begin_write()?;
         let repo = crate::git::LibraryRepo::open(&self.root)?;
+        self.commit_restoring(&repo, message, restored)
+    }
+
+    fn commit_restoring(&mut self, repo: &crate::git::LibraryRepo, message: &str, restored: &mut BTreeSet<String>) -> Result<Option<String>> {
         let result = repo.commit_changes(message, crate::git::CommitScope::Auto, restored);
         for (id, meta) in &self.index {
             if restored.contains(&meta.rel) { self.parsed.remove(id); self.forget_loaded(id); }
         }
         result
+    }
+
+    pub fn git_commit_and_push(&mut self, message: &str, auth: &crate::git::Auth, restored: &mut BTreeSet<String>) -> Result<crate::git::CommitAndPush> {
+        let lock = self.begin_write()?;
+        let repo = crate::git::LibraryRepo::open(&self.root)?;
+        repo.check_sync_branch()?;
+        let committed = self.commit_restoring(&repo, message, restored)?.is_some();
+        let mut integrated = false;
+        let sync = (|| {
+            integrated = repo.integrate_for_push(auth)?;
+            repo.push(auth)
+        })();
+        drop(lock);
+        let sync = if integrated { self.reload_after_git().and(sync) } else { sync };
+        Ok(crate::git::CommitAndPush { committed, integrated, sync })
     }
 
     pub fn git_stage(&mut self, path: &str, stage: bool) -> Result<()> {
@@ -120,13 +139,16 @@ impl Store {
         let lock = self.begin_write()?;
         let changed = pull(crate::git::LibraryRepo::open(&self.root)?)?;
         drop(lock);
-        if changed {
-            self.parsed.clear();
-            self.loaded.borrow_mut().clear(); self.loaded_titles.borrow_mut().clear();
-            // Reload both indexes before a caller refreshes its editors.
-            let _lock = self.begin_write()?;
-        }
+        if changed { self.reload_after_git()?; }
         Ok(changed)
+    }
+
+    fn reload_after_git(&mut self) -> Result<()> {
+        self.parsed.clear();
+        self.loaded.borrow_mut().clear(); self.loaded_titles.borrow_mut().clear();
+        // Reload both indexes before a caller refreshes its editors.
+        let _lock = self.begin_write()?;
+        Ok(())
     }
 }
 

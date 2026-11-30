@@ -434,6 +434,125 @@ fn local_push_clone_pull_and_divergence_keep_documents_and_resources_safe() {
 }
 
 #[test]
+fn commit_and_push_replays_local_commits_and_preserves_partly_staged_drafts() {
+    let server = Library::new(); let bare = Repository::init_bare(&server.0).unwrap();
+    let source = Library::new(); let mut a = source.store(); a.enable_git().unwrap();
+    let first = a.create_from(&doc("First")).unwrap(); let second = a.create_from(&doc("Second")).unwrap();
+    let auth = Auth::default(); let repo = source.git(); configure(&repo, &server.0);
+    let mut restored = BTreeSet::new();
+    let initial = a.git_commit_and_push("initial", &auth, &mut restored).unwrap();
+    assert!(initial.committed && !initial.integrated); initial.sync.unwrap();
+
+    let clone = Library::new(); LibraryRepo::clone_into(server.0.to_str().unwrap(), &clone.0, &auth).unwrap();
+    let mut b = clone.store(); let peer = clone.git(); configure(&peer, &server.0);
+    b.rename(&first, "Local rename").unwrap();
+    let before = b.git_commit("rename locally").unwrap().unwrap();
+    let mut edit = doc("Local rename"); edit.blocks.push(crate::model::Block::text("staged text"));
+    b.save(&first, &edit).unwrap();
+    let first_path = format!("Notes/{first}.xml");
+    b.git_stage(&first_path, true).unwrap();
+    edit.blocks.push(crate::model::Block::text("later draft text")); b.save(&first, &edit).unwrap();
+    let draft_body = std::fs::read(clone.0.join(&first_path)).unwrap();
+    let draft_note = b.create_from_in(&doc("Draft child"), Some(&first)).unwrap();
+    std::fs::create_dir_all(clone.0.join("Files")).unwrap();
+    std::fs::write(clone.0.join("Files/draft.pdf"), b"uncommitted attachment").unwrap();
+    std::fs::write(clone.0.join("local.txt"), b"untracked unrelated file").unwrap();
+
+    let mut edit = doc("Remote edit"); edit.blocks.push(crate::model::Block::text("new remote text"));
+    a.save(&second, &edit).unwrap();
+    let remote_note = a.create_from_in(&doc("Remote child"), Some(&second)).unwrap();
+    std::fs::create_dir_all(source.0.join("Files")).unwrap();
+    std::fs::write(source.0.join("Files/remote.pdf"), b"remote attachment").unwrap();
+    let remote = a.git_commit("remote change").unwrap().unwrap(); repo.push(&auth).unwrap();
+
+    let outcome = b.git_commit_and_push("local body", &auth, &mut restored).unwrap();
+    assert!(outcome.committed && outcome.integrated); outcome.sync.unwrap();
+    let head = peer.repo.head().unwrap().peel_to_commit().unwrap();
+    assert_eq!(bare.refname_to_id("refs/heads/main").unwrap(), head.id());
+    assert_eq!(head.message().unwrap(), "local body");
+    let parent = head.parent(0).unwrap();
+    assert_ne!(parent.id().to_string(), before);
+    assert_eq!(parent.message().unwrap(), "rename locally");
+    assert_eq!(parent.parent_id(0).unwrap().to_string(), remote);
+    let saved = peer.revision(&head.id().to_string(), &first).unwrap();
+    assert!(saved.contains("staged text") && !saved.contains("later draft text"));
+    assert!(head.tree().unwrap().get_path(Path::new("Files/draft.pdf")).is_err());
+    assert!(peer.revision(&head.id().to_string(), &draft_note).is_err());
+    assert_eq!(std::fs::read(clone.0.join(first_path)).unwrap(), draft_body);
+    assert_eq!(std::fs::read(clone.0.join("Files/draft.pdf")).unwrap(), b"uncommitted attachment");
+    assert_eq!(std::fs::read(clone.0.join("Files/remote.pdf")).unwrap(), b"remote attachment");
+    assert_eq!(std::fs::read(clone.0.join("local.txt")).unwrap(), b"untracked unrelated file");
+    assert!(b.load(&second).unwrap().plain_text().contains("new remote text"));
+    assert!(b.load(&remote_note).is_ok() && b.load(&draft_note).is_ok());
+    assert_eq!(peer.index_tree().unwrap().id(), head.tree_id());
+}
+
+#[test]
+fn commit_and_push_keeps_local_commit_when_remote_trashes_a_changed_note() {
+    for draft_only in [false, true] {
+        let server = Library::new(); let bare = Repository::init_bare(&server.0).unwrap();
+        let source = Library::new(); let mut a = source.store(); a.enable_git().unwrap();
+        let first = a.create_from(&doc("Conflict note")).unwrap(); let second = a.create_from(&doc("Other note")).unwrap();
+        let auth = Auth::default(); let repo = source.git(); configure(&repo, &server.0);
+        let initial = a.git_commit("initial").unwrap().unwrap(); repo.push(&auth).unwrap();
+        let clone = Library::new(); LibraryRepo::clone_into(server.0.to_str().unwrap(), &clone.0, &auth).unwrap();
+        let mut b = clone.store(); let peer = clone.git(); configure(&peer, &server.0);
+        if draft_only {
+            let mut other = doc("Other note"); other.blocks.push(crate::model::Block::text("selected edit"));
+            b.save(&second, &other).unwrap(); b.git_stage(&format!("Notes/{second}.xml"), true).unwrap();
+        }
+        let mut edit = doc("Conflict note"); edit.blocks.push(crate::model::Block::text("keep local edit"));
+        b.save(&first, &edit).unwrap();
+        let path = b.file_path(&first).unwrap(); let draft = std::fs::read(&path).unwrap();
+        a.delete(&first).unwrap(); let remote = a.git_commit("trash the note").unwrap().unwrap(); repo.push(&auth).unwrap();
+
+        let outcome = b.git_commit_and_push("save before sync", &auth, &mut BTreeSet::new()).unwrap();
+        assert!(outcome.committed && !outcome.integrated);
+        let error = outcome.sync.unwrap_err().to_string();
+        assert!(error.contains("同步冲突") && error.contains("Conflict note"), "{error}");
+        let head = peer.repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.parent_id(0).unwrap().to_string(), initial);
+        assert_eq!(head.message().unwrap(), "save before sync");
+        assert_eq!(peer.index_tree().unwrap().id(), head.tree_id());
+        assert_eq!(std::fs::read(path).unwrap(), draft);
+        assert!(b.list_trash().is_empty());
+        assert_eq!(bare.refname_to_id("refs/heads/main").unwrap().to_string(), remote);
+    }
+}
+
+#[test]
+fn commit_and_push_retries_the_saved_commit_and_can_fast_forward() {
+    let server = Library::new(); let remote_path = server.0.join("remote.git");
+    let source = Library::new(); let mut a = source.store(); a.enable_git().unwrap();
+    let id = a.create_from(&doc("Local note")).unwrap();
+    let repo = source.git(); configure(&repo, &remote_path);
+    let auth = Auth::default(); let mut restored = BTreeSet::new();
+    let failure = a.git_commit_and_push("saved before network error", &auth, &mut restored).unwrap();
+    assert!(failure.committed && !failure.integrated && failure.sync.is_err());
+    let saved = repo.head_oid();
+    let bare = Repository::init_bare(&remote_path).unwrap();
+    let retry = a.git_commit_and_push("retry", &auth, &mut restored).unwrap();
+    assert!(!retry.committed && !retry.integrated); retry.sync.unwrap();
+    assert_eq!(bare.refname_to_id("refs/heads/main").unwrap(), saved);
+
+    let clone = Library::new(); LibraryRepo::clone_into(remote_path.to_str().unwrap(), &clone.0, &auth).unwrap();
+    let mut b = clone.store(); let peer = clone.git(); configure(&peer, &remote_path);
+    b.rename(&id, "Remote note").unwrap();
+    b.git_commit("remote rename").unwrap(); peer.push(&auth).unwrap();
+    let fast_forward = a.git_commit_and_push("sync", &auth, &mut restored).unwrap();
+    assert!(!fast_forward.committed && fast_forward.integrated); fast_forward.sync.unwrap();
+    assert_eq!(repo.head_oid(), peer.head_oid());
+    assert_eq!(a.load(&id).unwrap().title.text, "Remote note");
+
+    bare.reference("refs/heads/main", saved, true, "remote rewind").unwrap();
+    let rewound = a.git_commit_and_push("sync", &auth, &mut restored).unwrap();
+    assert!(!rewound.committed && !rewound.integrated);
+    assert!(rewound.sync.unwrap_err().to_string().contains("历史被改写"));
+    assert_eq!(bare.refname_to_id("refs/heads/main").unwrap(), saved);
+    assert_eq!(repo.head_oid(), peer.head_oid());
+}
+
+#[test]
 fn automatic_pull_uses_saved_settings_and_rechecks_the_worktree_before_applying() {
     let server = Library::new(); Repository::init_bare(&server.0).unwrap();
     let source = Library::new(); let mut a = source.store(); a.enable_git().unwrap();
@@ -885,7 +1004,7 @@ fn ssh_push_clone_pull_with_self_signed_lfs() {
     let ca = std::env::var("QUIET_MD_TEST_CA").unwrap();
     let key = std::env::var("QUIET_MD_TEST_KEY").unwrap();
     let server = std::env::var("QUIET_MD_TEST_BARE").unwrap();
-    Repository::init_bare(server).unwrap();
+    let bare = Repository::init_bare(server).unwrap();
     let config = Config { name: "SSH Test".into(), email: "ssh@example.invalid".into(), remote, ssh_key: key, lfs_ca_info: ca, ..Default::default() };
     let auth = Auth { ssh_passphrase: "test-key-password".into(), ..Default::default() };
     let source = Library::new(); let mut store = source.store(); store.enable_git().unwrap();
@@ -923,6 +1042,24 @@ fn ssh_push_clone_pull_with_self_signed_lfs() {
     repo.commit("second").unwrap(); repo.push(&auth).unwrap(); cloned.pull(&auth).unwrap();
     assert_eq!(destination.store().load(&id).unwrap().title.text, "Updated over SSH");
     assert_eq!(std::fs::read(destination.0.join("Images/photo.png")).unwrap(), b"second picture");
+    let remote_note = store.create_from(&doc("Remote note")).unwrap();
+    std::fs::write(source.0.join("Images/remote.png"), b"remote picture").unwrap();
+    repo.commit("remote update").unwrap(); repo.push(&auth).unwrap();
+    let remote_tip = repo.head_oid();
+    std::fs::write(destination.0.join("Images/local.png"), b"local picture ready for upload").unwrap();
+    let mut peer = destination.store(); let mut restored = BTreeSet::new();
+    // The remote can refuse the ref after both fetching and LFS transfer succeeded.
+    let lock = bare.path().join("refs/heads/main.lock"); std::fs::write(&lock, "locked").unwrap();
+    let failed = peer.git_commit_and_push("local update", &auth, &mut restored).unwrap();
+    assert!(failed.committed && failed.integrated && failed.sync.is_err());
+    assert_eq!(bare.refname_to_id("refs/heads/main").unwrap(), remote_tip);
+    assert_eq!(peer.load(&remote_note).unwrap().title.text, "Remote note");
+    assert_eq!(std::fs::read(destination.0.join("Images/remote.png")).unwrap(), b"remote picture");
+    let integrated = cloned.head_oid();
+    std::fs::remove_file(lock).unwrap();
+    let retry = peer.git_commit_and_push("retry", &auth, &mut restored).unwrap();
+    assert!(!retry.committed && !retry.integrated); retry.sync.unwrap();
+    assert_eq!(bare.refname_to_id("refs/heads/main").unwrap(), integrated);
     let text = std::fs::read_to_string(cloned.repo.path().join("config")).unwrap();
     assert!(!text.contains("test-key-password") && !text.contains("fixture-token"));
 }
