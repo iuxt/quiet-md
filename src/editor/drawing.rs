@@ -27,7 +27,7 @@ use gpui::{prelude::FluentBuilder, *};
 use quiet_excalidraw::core::{self as scene, arrowhead::Arrowhead, bounds::element_bounds, element::{Element, TextElement}, factory::{self, ElementOptions}, geometry::Point as World, scene::Scene, types::{FillStyle, FontFamily, Roundness, RoundnessType, StrokeStyle, TextAlign as DrawingAlign, VerticalAlign}};
 use quiet_excalidraw::render::shape::{Drawable, Op, Rgba as Ink, render_element, render_element_with_lookup, stroke_clip_regions};
 actions!(drawing, [SaveDrawing, UndoDrawing, RedoDrawing, CopyDrawing, CutDrawing, PasteDrawing, SelectDrawing, DuplicateDrawing,
-    GroupDrawing, UngroupDrawing, EditDrawingPoints, LinkDrawing, LockDrawing, CopyDrawingStyle, PasteDrawingStyle, FindDrawing, OpenDrawing, ExportDrawing, CopyDrawingPng, PasteDrawingText, DrawingPalette]);
+    GroupDrawing, UngroupDrawing, MoveDrawingBack, MoveDrawingForward, EditDrawingPoints, LinkDrawing, LockDrawing, CopyDrawingStyle, PasteDrawingStyle, FindDrawing, OpenDrawing, ExportDrawing, CopyDrawingPng, PasteDrawingText, DrawingPalette]);
 
 pub(crate) fn load_fonts(cx: &App) {
     let fonts = quiet_excalidraw::fonts::BUNDLED.iter().map(|(_, data)| std::borrow::Cow::Borrowed(*data)).collect();
@@ -46,6 +46,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-v", PasteDrawing, context), KeyBinding::new("secondary-a", SelectDrawing, context),
         KeyBinding::new("cmd-d", DuplicateDrawing, context), KeyBinding::new("secondary-g", GroupDrawing, context),
         KeyBinding::new("secondary-shift-g", UngroupDrawing, context), KeyBinding::new("secondary-enter", EditDrawingPoints, context),
+        KeyBinding::new("secondary-[", MoveDrawingBack, context), KeyBinding::new("secondary-]", MoveDrawingForward, context),
         KeyBinding::new("secondary-k", LinkDrawing, context), KeyBinding::new("secondary-shift-l", LockDrawing, context),
         KeyBinding::new("secondary-alt-c", CopyDrawingStyle, context), KeyBinding::new("secondary-alt-v", PasteDrawingStyle, context),
         KeyBinding::new("cmd-f", FindDrawing, context),
@@ -1228,9 +1229,16 @@ impl DrawingEditor {
         let selected = selection_indices(&self.doc.scene, &self.selection);
         let mut order: Vec<_> = (0..self.doc.scene.elements.len()).collect();
         match direction {
-            LayerMove::Bottom | LayerMove::Top => order.sort_by_key(|i| selected.contains(i) == matches!(direction, LayerMove::Bottom)),
-            LayerMove::Back => for i in 1..order.len() { if selected.contains(&order[i]) && !selected.contains(&order[i - 1]) { order.swap(i, i - 1); } },
-            LayerMove::Forward => for i in (0..order.len().saturating_sub(1)).rev() { if selected.contains(&order[i]) && !selected.contains(&order[i + 1]) { order.swap(i, i + 1); } },
+            LayerMove::Bottom => order.sort_by_key(|i| !selected.contains(i)),
+            LayerMove::Top => order.sort_by_key(|i| selected.contains(i)),
+            LayerMove::Back | LayerMove::Forward => {
+                let mut live: Vec<_> = order.iter().copied().filter(|&i| !self.doc.scene.elements[i].is_deleted()).collect();
+                if matches!(direction, LayerMove::Forward) { live.reverse(); }
+                for pair in live.windows(2) {
+                    let (neighbor, current) = (pair[0], pair[1]);
+                    if selected.contains(&order[current]) && !selected.contains(&order[neighbor]) { order.swap(current, neighbor); }
+                }
+            }
         }
         if order.iter().enumerate().all(|(i, old)| i == *old) { return; }
         self.checkpoint();
@@ -2114,6 +2122,8 @@ impl Render for DrawingEditor {
             }))
             .on_action(cx.listener(|d, _: &GroupDrawing, _, cx| { if d.editable() { d.group_selection(false, cx); } }))
             .on_action(cx.listener(|d, _: &UngroupDrawing, _, cx| { if d.editable() { d.group_selection(true, cx); } }))
+            .on_action(cx.listener(|d, _: &MoveDrawingBack, w, cx| { if d.focus.is_focused(w) && d.editable() { d.reorder(LayerMove::Back, cx); } }))
+            .on_action(cx.listener(|d, _: &MoveDrawingForward, w, cx| { if d.focus.is_focused(w) && d.editable() { d.reorder(LayerMove::Forward, cx); } }))
             .on_action(cx.listener(|d, _: &LinkDrawing, w, cx| { if d.editable() { d.open_link_editor(w, cx); } }))
             .on_action(cx.listener(|d, _: &LockDrawing, _, cx| { if d.editable() { d.lock_selection(cx); } }))
             .on_action(cx.listener(|d, _: &CopyDrawingStyle, _, cx| { if d.editable() { d.copy_style(cx); } }))

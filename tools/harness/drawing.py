@@ -79,6 +79,20 @@ def live(scene, kind=None):
     return [e for e in scene["elements"] if not e["isDeleted"] and (kind is None or e["type"] == kind)]
 
 
+scene = run("layer-top", "click 350 399\nkey cmd-shift-]\n")
+assert [e["id"] for e in live(scene)] == ["b", "c", "a", "label"]
+
+scene = run("layer-bottom", "click 850 599\nkey cmd-shift-[\nkey cmd-z\nkey cmd-shift-z\n")
+assert [e["id"] for e in live(scene)] == ["c", "a", "b", "label"]
+
+unlabelled_shapes = [dict(e, boundElements=None) for e in shapes[:3]]
+scene = run("layer-forward-past-deleted", "click 600 499\nkey backspace\nclick 350 399\nkey cmd-]\n", unlabelled_shapes)
+assert [e["id"] for e in live(scene)] == ["c", "a"]
+
+scene = run("layer-back-past-deleted", "click 600 499\nkey backspace\nclick 850 599\nkey cmd-[\n", unlabelled_shapes)
+assert [e["id"] for e in live(scene)] == ["c", "a"]
+
+
 lib = source("select-preview", shapes)
 script = work / "select-preview.txt"
 script.write_text(start + "click 650 290\nwait 700\nclick 650 290\nwait 400\nkey backspace\nwait 1000\n")

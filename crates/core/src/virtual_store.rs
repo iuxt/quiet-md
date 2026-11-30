@@ -2,6 +2,9 @@
 use super::*;
 use crate::manifest::Deleted;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Adoption { source: String, destination: String, id: String }
+
 impl Store {
     pub(super) fn manifest_title(&self, id: &str, doc: &mut Document) {
         if let Some(meta) = self.index.get(id).or_else(|| self.trash.get(id).map(|t| &t.meta)).filter(|m| !m.local()) && let Some(title) = &meta.name && doc.title.text != *title {
@@ -132,9 +135,25 @@ impl Store {
     }
 
     fn adopt_virtual_notes(&mut self) -> Result<()> {
-        let known: HashSet<_> = self.index.values().filter(|m| !m.local()).map(|m| m.rel.clone())
+        let journal = crate::git::safe_path(&self.root, ".quiet/adoption.json")?;
+        if journal.exists() {
+            let pending: Adoption = serde_json::from_slice(&std::fs::read(&journal)?)?;
+            let source = crate::git::safe_path(&self.root, &pending.source)?;
+            let destination = crate::git::safe_path(&self.root, &pending.destination)?;
+            anyhow::ensure!(source.parent() == Some(self.root.join(NOTES).as_path()) && destination.parent() == source.parent(), "自动收录记录中的路径无效");
+            let committed = self.index.get(&pending.id).or_else(|| self.trash.get(&pending.id).map(|t| &t.meta)).is_some_and(|m| m.rel == pending.destination);
+            if !committed {
+                if destination.exists() {
+                    anyhow::ensure!(!source.exists(), "自动收录的原文件已存在，无法恢复：{}", source.display());
+                    std::fs::rename(&destination, &source)?;
+                    #[cfg(unix)]
+                    std::fs::File::open(self.root.join(NOTES))?.sync_all()?;
+                } else { anyhow::ensure!(source.exists(), "自动收录的正文文件不存在"); }
+            }
+            std::fs::remove_file(&journal)?;
+        }
+        let mut known: HashSet<_> = self.index.values().filter(|m| !m.local()).map(|m| m.rel.clone())
             .chain(self.manifest.trash.iter().filter_map(|t| t.body_rel())).collect();
-        let mut dirty = false;
         for entry in std::fs::read_dir(self.root.join(NOTES))? {
             let entry = entry?;
             anyhow::ensure!(!entry.file_type()?.is_symlink(), "正文文件不能使用符号链接");
@@ -150,13 +169,20 @@ impl Store {
             let rel = format!("{NOTES}/{id}.{}", if markdown { "md" } else { "xml" });
             if rel != format!("{NOTES}/{name}") {
                 let to = self.uuid_rel(NOTES, &id, if markdown { "md" } else { "xml" })?;
+                let pending = Adoption { source: format!("{NOTES}/{name}"), destination: rel.clone(), id: id.clone() };
+                std::fs::create_dir_all(journal.parent().context("自动收录记录目录不存在")?)?;
+                write_atomic(&journal, &serde_json::to_vec(&pending)?)?;
                 std::fs::rename(entry.path(), self.abs(&to))?;
+                #[cfg(unix)]
+                std::fs::File::open(self.root.join(NOTES))?.sync_all()?;
             }
             let t = now();
-            self.index.insert(id, Meta { created: t, modified: t, name: Some(title), rel, markdown, ..Default::default() });
-            dirty = true;
+            let mut index = self.index.clone();
+            known.insert(rel.clone());
+            index.insert(id, Meta { created: t, modified: t, name: Some(title), rel, markdown, ..Default::default() });
+            self.commit_virtual_metadata(index, self.trash.clone())?;
+            if journal.exists() { std::fs::remove_file(&journal)?; }
         }
-        if dirty { self.save_index()?; }
         Ok(())
     }
 
@@ -201,6 +227,39 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_adoption_restores_original_markdown_title() {
+        let root = std::env::temp_dir().join(format!("quiet-adoption-{}", uuid::Uuid::new_v4()));
+        let mut store = Store::open_at(root.clone()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let source = "Notes/Original title.md".to_string();
+        let destination = format!("Notes/{id}.md");
+        std::fs::write(root.join(&source), "Some text").unwrap();
+        let journal = root.join(".quiet/adoption.json");
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        write_atomic(&journal, &serde_json::to_vec(&Adoption { source: source.clone(), destination: destination.clone(), id }).unwrap()).unwrap();
+        std::fs::rename(root.join(&source), root.join(&destination)).unwrap();
+        let entries = store.list();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "Original title");
+        assert!(!journal.exists());
+        assert!(!root.join(source).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn failed_adoption_manifest_write_keeps_markdown_title() {
+        let root = std::env::temp_dir().join(format!("quiet-adoption-failure-{}", uuid::Uuid::new_v4()));
+        let mut store = Store::open_at(root.clone()).unwrap();
+        std::fs::write(root.join("Notes/Original title.md"), "Some text").unwrap();
+        let manifest = root.join(FILE); let saved = root.join("saved-manifest.json");
+        std::fs::rename(&manifest, &saved).unwrap(); std::fs::create_dir(&manifest).unwrap();
+        assert!(store.adopt_virtual_notes().is_err());
+        std::fs::remove_dir(&manifest).unwrap(); std::fs::rename(&saved, &manifest).unwrap();
+        let entries = store.list();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "Original title");
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn failed_manifest_publish_preserves_bodies_and_trash_state() {
         for restoring in [false, true] {

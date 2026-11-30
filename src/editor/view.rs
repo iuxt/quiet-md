@@ -2381,17 +2381,24 @@ impl Editor {
         }
         self.core.clear_block_sel();
         self.goal_x = None;
-        let text = self.core.text_of(pos.block).map(|t| t.text.clone()).unwrap_or_default();
+        let text = self.core.text_of(pos.block).map_or("", |t| t.text.as_str());
         if ev.modifiers.shift {
             self.set_caret(pos, true);
             self.cell_drag_to(ev.position, cx);
         } else if ev.click_count == 2 && !text.is_empty() {
-            let r = core::word_at(&text, pos.offset);
+            let r = core::word_at(text, pos.offset);
             self.set_caret(Pos::new(pos.block, r.start), false);
             self.core.sel.head = Pos::new(pos.block, r.end);
         } else if ev.click_count >= 3 {
-            self.set_caret(Pos::new(pos.block, 0), false);
-            self.core.sel.head = Pos::new(pos.block, text.len());
+            let (start, end) = if self.core.is_code(pos.block) {
+                let start = text[..pos.offset].rfind('\n').map_or(0, |i| i + 1);
+                let end = text[pos.offset..].find('\n').map_or(text.len(), |i| pos.offset + i);
+                (start, end)
+            } else {
+                (0, text.len())
+            };
+            self.set_caret(Pos::new(pos.block, start), false);
+            self.core.sel.head = Pos::new(pos.block, end);
         } else {
             self.set_caret(pos, false);
             self.caret_row_end = at_row_end.then_some((pos.block, pos.offset));
