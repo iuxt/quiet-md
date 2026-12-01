@@ -356,37 +356,37 @@ th {
 
 /* 代码高亮：Obsidian 的 --code-* 变量 */
 .token.comment {
-  color: var(--text-faint);
+  color: light-dark(#007000, #79a665);
 }
 
 .token.keyword {
-  color: #d53984;
+  color: light-dark(#8f269b, #c586c0);
 }
 
 .token.tag {
-  color: rgb(233, 49, 71);
+  color: light-dark(#800000, #569cd6);
 }
 
 .token.string {
-  color: rgb(8, 185, 78);
+  color: light-dark(#a31515, #ce9178);
 }
 
 .token.number {
-  color: rgb(120, 82, 238);
+  color: light-dark(#08794f, #b5cea8);
 }
 
 .token.boolean {
-  color: rgb(120, 82, 238);
+  color: light-dark(#0000ff, #569cd6);
 }
 
 .token.class-name {
-  color: rgb(224, 172, 0);
+  color: light-dark(#216e83, #4ec9b0);
 }
 
 .token.attr-name {
-  color: #00bfbc;
+  color: light-dark(#0451a5, #9cdcfe);
 }
 
 .token.function {
-  color: rgb(224, 172, 0);
+  color: light-dark(#795e26, #dcdcaa);
 }

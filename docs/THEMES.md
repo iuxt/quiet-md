@@ -31,6 +31,7 @@ blockquote { border-left: 3px solid var(--accent); }
 - 支持 `/* 注释 */`、`var(--x, 备用值)`、逗号分隔的多个选择器；`@media` 等 at 规则整段忽略。
 - 长度：`px`（= pt）、`em`（字号相对正文，其它相对当前元素的字号）、`rem`（16）、无单位的 `line-height`（倍数）。
 - 颜色：`#rgb`、`#rgba`、`#rrggbb`、`#rrggbbaa`、`rgb()`、`rgba()`、`hsl()`、`hsla()`、`transparent`、`white`、`black`；颜色属性写 `inherit` 表示沿用文字颜色。
+- 选择器的颜色属性和 `--token-*` 可以用 `light-dark(浅色模式颜色, 深色模式颜色)` 分别指定两种颜色。单个颜色会在深色模式下自动转换。
 - `font-family` 取列表里第一个已安装的字体；`system-ui`、`-apple-system`、`sans-serif` 是系统字体，`ui-monospace`、`monospace` 是系统等宽字体。
 
 ## 选择器与属性
@@ -82,5 +83,5 @@ blockquote { border-left: 3px solid var(--accent); }
 ## 范围
 
 - 主题只改**文档本身**：侧栏、菜单、设置等界面不受主题影响。
-- 暂无深色模式：纸面可以设成深色，但界面外壳仍是浅色。
+- 应用的浅色或深色模式由设置中的外观选项决定。
 - 块的整体结构（例如代码块的工具条、表格的行列工具）不由 CSS 决定。

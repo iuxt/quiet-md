@@ -42,6 +42,8 @@ pub enum Def {
     Tok(&'static str),
     /// A colour of its own.
     Rgb(u32),
+    /// Explicit light and dark colours.
+    RgbPair(u32, u32),
     /// No colour of its own: the surrounding text colour.
     Inherit,
     Family(&'static str),
@@ -154,13 +156,15 @@ pub static PROPS: LazyLock<Vec<Prop>> = LazyLock::new(|| {
         p(".callout", "padding-top", "callout.pad-y", Len, N(12.), Unused),
         p(".callout", "padding-left", "callout.pad-x", Len, N(14.), Unused),
     ]);
-    // Code highlighting, in Prism's class names.
-    for (sel, key, rgb) in [
-        (".token.comment", "syntax.comment", 0x8d9096), (".token.keyword", "syntax.keyword", 0xb2565c), (".token.tag", "syntax.tag", 0xb2565c),
-        (".token.string", "syntax.string", 0x89713a), (".token.number", "syntax.number", 0x9759b3), (".token.boolean", "syntax.literal", 0x9759b3),
-        (".token.class-name", "syntax.type", 0x3878b1), (".token.attr-name", "syntax.attr", 0x3878b1), (".token.function", "syntax.function", 0x5f7e43),
+    // VS Code Light+ / Dark+ (light_plus.json, dark_plus.json and the included
+    // light_vs.json, dark_vs.json in extensions/theme-defaults/themes), with
+    // contrast adjustments for Quiet.md's code backgrounds. Selectors follow Prism.
+    for (sel, key, light, dark) in [
+        (".token.comment", "syntax.comment", 0x007000, 0x79a665), (".token.keyword", "syntax.keyword", 0x8f269b, 0xc586c0), (".token.tag", "syntax.tag", 0x800000, 0x569cd6),
+        (".token.string", "syntax.string", 0xa31515, 0xce9178), (".token.number", "syntax.number", 0x08794f, 0xb5cea8), (".token.boolean", "syntax.literal", 0x0000ff, 0x569cd6),
+        (".token.class-name", "syntax.type", 0x216e83, 0x4ec9b0), (".token.attr-name", "syntax.attr", 0x0451a5, 0x9cdcfe), (".token.function", "syntax.function", 0x795e26, 0xdcdcaa),
     ] {
-        v.push(p(sel, "color", key, Color, Rgb(rgb), Rgb(rgb)));
+        v.push(p(sel, "color", key, Color, RgbPair(light, dark), RgbPair(light, dark)));
     }
     v
 });
@@ -198,14 +202,26 @@ fn canon_sel(s: &str) -> String {
 #[derive(Default)]
 pub struct Style {
     pub feishu: bool,
-    pub tokens: Vec<Option<Hsla>>,
+    tokens: Vec<Option<ThemeColor>>,
     values: HashMap<&'static str, Val>,
     /// Named colours: `color.red`, `background.light-red`, `callout.red`, `highlight.red`, `border.red`.
     palette: HashMap<String, Hsla>,
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Val { N(f32), C(Hsla), F(&'static str), B(bool), Line(LineStyle), Inherit }
+enum Val { N(f32), C(ThemeColor), F(&'static str), B(bool), Line(LineStyle), Inherit }
+
+#[derive(Clone, Copy, Debug)]
+enum ThemeColor { Adaptive(Hsla), Pair(Hsla, Hsla) }
+
+impl ThemeColor {
+    fn resolve(self) -> Hsla {
+        match self {
+            Self::Adaptive(c) => crate::theme::adapt(c),
+            Self::Pair(light, dark) => if crate::theme::dark() { dark } else { light },
+        }
+    }
+}
 
 impl Style {
     pub fn plain(feishu: bool) -> Style { Style { feishu, tokens: vec![None; TOKENS.len()], ..Default::default() } }
@@ -225,11 +241,12 @@ impl Style {
     /// A colour property: its own value, its token's, or `None` (inherit).
     pub fn color(&self, key: &str) -> Option<Hsla> {
         match self.values.get(key) {
-            Some(Val::C(c)) => Some(crate::theme::adapt(*c)),
+            Some(Val::C(c)) => Some(c.resolve()),
             Some(Val::Inherit) => None,
             _ => match self.def(key) {
                 Def::Tok(t) => Some(self.token(t)),
                 Def::Rgb(v) => Some(crate::theme::c(v)),
+                Def::RgbPair(light, dark) => Some(gpui::rgb(if crate::theme::dark() { dark } else { light }).into()),
                 _ => None,
             },
         }
@@ -254,7 +271,7 @@ impl Style {
     }
     pub fn token(&self, name: &str) -> Hsla {
         let i = TOKENS.iter().position(|t| *t == name).unwrap_or(0);
-        self.tokens[i].map(crate::theme::adapt).unwrap_or_else(|| crate::editor_theme::base_color(i, self.feishu))
+        self.tokens[i].map(ThemeColor::resolve).unwrap_or_else(|| crate::editor_theme::base_color(i, self.feishu))
     }
     /// A named colour the theme sets (`kind` is color / background / callout / highlight / border).
     pub fn palette(&self, kind: &str, name: &str) -> Option<Hsla> {
@@ -309,7 +326,7 @@ pub fn active() -> &'static Style {
     let p = ACTIVE.load(Ordering::Relaxed);
     if p.is_null() { &PLAIN } else { unsafe { &*p } }
 }
-pub fn color(i: usize) -> Option<Hsla> { active().tokens.get(i).copied().flatten().map(crate::theme::adapt) }
+pub fn color(i: usize) -> Option<Hsla> { active().tokens.get(i).copied().flatten().map(ThemeColor::resolve) }
 /// Bumped whenever what is drawn may change (the editor re-measures its rows).
 pub fn generation() -> u64 { GENERATION.load(Ordering::Relaxed) }
 /// Something every theme draws changed (light / dark).
@@ -388,6 +405,22 @@ fn subst(v: &str, vars: &HashMap<String, String>, depth: u8) -> String {
 }
 
 fn unquote(s: &str) -> String { s.trim().trim_matches(|c| c == '"' || c == '\'').to_string() }
+
+fn parse_theme_color(v: &str) -> Option<ThemeColor> {
+    if let Some(pair) = v.trim().strip_prefix("light-dark(").and_then(|v| v.strip_suffix(')')) {
+        let mut depth = 0;
+        for (i, ch) in pair.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => return Some(ThemeColor::Pair(parse_color(&pair[..i])?, parse_color(&pair[i + 1..])?)),
+                _ => {}
+            }
+        }
+        return None;
+    }
+    parse_color(v).map(ThemeColor::Adaptive)
+}
 
 pub fn parse_color(v: &str) -> Option<Hsla> {
     let v = v.trim().to_lowercase();
@@ -529,7 +562,7 @@ fn parse_with_fonts<'a>(css: &str, fonts: &mut dyn FnMut() -> &'a [String]) -> R
         }
         if let Some(t) = n.strip_prefix("--token-") {
             let t = t.replace('-', "_");
-            match (TOKENS.iter().position(|x| *x == t), parse_color(&v)) {
+            match (TOKENS.iter().position(|x| *x == t), parse_theme_color(&v)) {
                 (Some(i), Some(c)) => st.tokens[i] = Some(c),
                 _ => warn.push(format!("{n}: {v}")),
             }
@@ -597,7 +630,7 @@ fn parse_with_fonts<'a>(css: &str, fonts: &mut dyn FnMut() -> &'a [String]) -> R
             Kind::Len => parse_len(v, if p.prop == "font-size" { body } else { em }, unitless).filter(|n| (0. ..2000.).contains(n)).map(Val::N),
             Kind::Weight => parse_weight(v).map(Val::N),
             Kind::Color if matches!(v.trim().to_lowercase().as_str(), "inherit" | "currentcolor") => Some(Val::Inherit),
-            Kind::Color => parse_color(v).map(Val::C),
+            Kind::Color => parse_theme_color(v).map(Val::C),
             Kind::Font => parse_font(v, fonts).map(Val::F),
             Kind::Underline => match v.trim() { "underline" => Some(Val::B(true)), "none" => Some(Val::B(false)), _ => None },
             Kind::Strike => match v.trim() { "line-through" => Some(Val::B(true)), "none" => Some(Val::B(false)), _ => None },
@@ -815,7 +848,10 @@ fn base_css(feishu: bool, name: &str, name_en: &str, description: &str) -> Strin
         let v = match p.kind {
             Kind::Len => format!("{}px", css_num(st.num(&p.key))),
             Kind::Weight => css_num(st.num(&p.key)),
-            Kind::Color => st.color(&p.key).map_or_else(|| "inherit".into(), css_color),
+            Kind::Color => match def {
+                Def::RgbPair(light, dark) => format!("light-dark(#{light:06x}, #{dark:06x})"),
+                _ => st.color(&p.key).map_or_else(|| "inherit".into(), css_color),
+            },
             // Keep bundled CSS portable and stable; Linux resolves the Feishu monospace default separately.
             Kind::Font if feishu && p.key == "pre.font" => "Menlo".into(),
             Kind::Font => css_font(st.font(&p.key)),
@@ -883,6 +919,7 @@ mod tests {
             .page, body { font-size: 16px; line-height: 1.5; font-family: "No Such", -apple-system, sans-serif; }
             h1 { font-size: 1.875em; line-height: 1.3; margin-top: 2em; font-weight: 600; }
             blockquote { border-left: 3px solid var(--accent); }
+            .token.keyword { color: light-dark(rgb(143, 38, 155), #c586c0); }
             a { text-decoration: underline rgba(55, 53, 47, .4); }
             hr { border-top: 1px solid #e0e0e0; }
             .callout { padding: 16px 16px 16px 12px; }
@@ -896,6 +933,9 @@ mod tests {
         assert_eq!((st.num("h1.size"), st.num("h1.line"), st.num("h1.mt")), (30., 39., 60.));
         assert_eq!(st.num("quote.bar"), 3.);
         assert!(st.color("quote.bar-color").is_some());
+        let Some(Val::C(ThemeColor::Pair(light, dark))) = st.values.get("syntax.keyword") else { panic!("expected explicit syntax colours") };
+        assert_eq!(css_color(*light), "#8f269b");
+        assert_eq!(css_color(*dark), "#c586c0");
         assert!(st.flag("a.underline") && st.color("a.underline-color").is_some());
         assert_eq!(st.line("hr.style"), LineStyle::Solid);
         assert_eq!((st.num("callout.pad-y"), st.num("callout.pad-x")), (16., 12.));

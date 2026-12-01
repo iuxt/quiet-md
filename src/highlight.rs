@@ -1,7 +1,5 @@
-//! Code block syntax colouring: a small lexer for the common languages,
-//! coloured with a light code palette (muted red keywords, olive names,
-//! ochre strings, blue types, violet numbers). Unknown languages (and
-//! Plain Text) stay uncoloured.
+//! Code block syntax colouring: a small lexer for common languages with
+//! colours from the document theme. Unknown languages and Plain Text stay uncoloured.
 
 use crate::theme::c;
 use gpui::Hsla;
@@ -35,7 +33,7 @@ enum Tok {
     Attr,
 }
 
-/// The theme's `.token.*` colours (the light code palette by default).
+/// The theme's `.token.*` colours.
 fn color(t: Tok) -> Hsla {
     let key = match t {
         Tok::Comment => "syntax.comment",
@@ -602,9 +600,9 @@ fn diff(text: &str) -> Vec<Span> {
     for line in text.split('\n') {
         let r = at..at + line.len();
         if line.starts_with('+') {
-            push(&mut out, r, Tok::String);
+            push(&mut out, r, Tok::Number);
         } else if line.starts_with('-') {
-            push(&mut out, r, Tok::Tag);
+            push(&mut out, r, Tok::String);
         } else if line.starts_with("@@") {
             push(&mut out, r, Tok::Title);
         }
@@ -651,14 +649,14 @@ mod tests {
         assert_eq!(
             k,
             vec![
-                ("fn".into(), 0xb2565c),
-                ("main".into(), 0x5f7e43),
-                ("println!".into(), 0x5f7e43),
-                ("\"hi\"".into(), 0x89713a),
-                ("// x".into(), 0x8d9096),
-                ("let".into(), 0xb2565c),
-                ("u8".into(), 0x3878b1),
-                ("3".into(), 0x9759b3),
+                ("fn".into(), 0x8f269b),
+                ("main".into(), 0x795e26),
+                ("println!".into(), 0x795e26),
+                ("\"hi\"".into(), 0xa31515),
+                ("// x".into(), 0x007000),
+                ("let".into(), 0x8f269b),
+                ("u8".into(), 0x216e83),
+                ("3".into(), 0x08794f),
             ]
         );
     }
@@ -666,16 +664,16 @@ mod tests {
     #[test]
     fn markup_tags() {
         let k = kinds("HTML", "<a href=\"x\">t</a>");
-        assert_eq!(k[0], ("a".into(), 0xb2565c));
-        assert_eq!(k[1], ("href".into(), 0x3878b1));
-        assert_eq!(k[2], ("\"x\"".into(), 0x89713a));
-        assert_eq!(k[3], ("a".into(), 0xb2565c));
+        assert_eq!(k[0], ("a".into(), 0x800000));
+        assert_eq!(k[1], ("href".into(), 0x0451a5));
+        assert_eq!(k[2], ("\"x\"".into(), 0xa31515));
+        assert_eq!(k[3], ("a".into(), 0x800000));
     }
 
     #[test]
     fn python_strings() {
         let k = kinds("Python", "x = f\"a{b}\"\n\"\"\"l1\nl2\"\"\"");
-        assert_eq!(k, vec![("f\"a{b}\"".into(), 0x89713a), ("\"\"\"l1\nl2\"\"\"".into(), 0x89713a)]);
+        assert_eq!(k, vec![("f\"a{b}\"".into(), 0xa31515), ("\"\"\"l1\nl2\"\"\"".into(), 0xa31515)]);
     }
 
     #[test]

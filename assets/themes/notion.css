@@ -354,37 +354,37 @@ th {
 
 /* 代码高亮：Notion 使用 Prism 的默认浅色配色 */
 .token.comment {
-  color: #708090;
+  color: light-dark(#007000, #79a665);
 }
 
 .token.keyword {
-  color: #0077aa;
+  color: light-dark(#8f269b, #c586c0);
 }
 
 .token.tag {
-  color: #990055;
+  color: light-dark(#800000, #569cd6);
 }
 
 .token.string {
-  color: #669900;
+  color: light-dark(#a31515, #ce9178);
 }
 
 .token.number {
-  color: #990055;
+  color: light-dark(#08794f, #b5cea8);
 }
 
 .token.boolean {
-  color: #990055;
+  color: light-dark(#0000ff, #569cd6);
 }
 
 .token.class-name {
-  color: #dd4a68;
+  color: light-dark(#216e83, #4ec9b0);
 }
 
 .token.attr-name {
-  color: #669900;
+  color: light-dark(#0451a5, #9cdcfe);
 }
 
 .token.function {
-  color: #dd4a68;
+  color: light-dark(#795e26, #dcdcaa);
 }

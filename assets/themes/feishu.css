@@ -269,37 +269,37 @@ th {
 }
 
 .token.comment {
-  color: #8d9096;
+  color: light-dark(#007000, #79a665);
 }
 
 .token.keyword {
-  color: #b2565c;
+  color: light-dark(#8f269b, #c586c0);
 }
 
 .token.tag {
-  color: #b2565c;
+  color: light-dark(#800000, #569cd6);
 }
 
 .token.string {
-  color: #89713a;
+  color: light-dark(#a31515, #ce9178);
 }
 
 .token.number {
-  color: #9759b3;
+  color: light-dark(#08794f, #b5cea8);
 }
 
 .token.boolean {
-  color: #9759b3;
+  color: light-dark(#0000ff, #569cd6);
 }
 
 .token.class-name {
-  color: #3878b1;
+  color: light-dark(#216e83, #4ec9b0);
 }
 
 .token.attr-name {
-  color: #3878b1;
+  color: light-dark(#0451a5, #9cdcfe);
 }
 
 .token.function {
-  color: #5f7e43;
+  color: light-dark(#795e26, #dcdcaa);
 }
