@@ -69,6 +69,7 @@ struct Syntax {
     case_insensitive: bool,
     /// Python-style `f"…"` prefixes and `"""…"""` strings.
     py_strings: bool,
+    shell_words: bool,
 }
 
 const C_LIKE_LITERALS: &[&str] = &["true", "false", "null", "nullptr", "NULL", "undefined", "nil", "None", "True", "False"];
@@ -186,6 +187,7 @@ fn syntax(lang: &str) -> Option<Syntax> {
                 "printf", "read", "exit", "sudo", "chmod", "chown", "git", "npm", "curl",
             ],
             sigil_vars: "$",
+            shell_words: matches!(lang, "Bash" | "Shell"),
             ..Default::default()
         },
         "SQL" => Syntax {
@@ -323,9 +325,8 @@ fn push(out: &mut Vec<Span>, r: Range<usize>, t: Tok) {
     }
 }
 
-/// End of a quoted string starting at `i` (handles backslash escapes;
-/// unterminated strings run to the end of the line).
-fn string_end(text: &str, i: usize, q: char) -> usize {
+/// End of a quoted string starting at `i`, with backslash escapes.
+fn string_end(text: &str, i: usize, q: char, multiline: bool) -> usize {
     let mut esc = false;
     for (k, ch) in text[i + q.len_utf8()..].char_indices() {
         let at = i + q.len_utf8() + k;
@@ -335,7 +336,7 @@ fn string_end(text: &str, i: usize, q: char) -> usize {
             esc = true;
         } else if ch == q {
             return at + ch.len_utf8();
-        } else if ch == '\n' && q != '`' {
+        } else if ch == '\n' && !multiline && q != '`' {
             return at;
         }
     }
@@ -352,6 +353,7 @@ fn number_end(text: &str, i: usize) -> usize {
 }
 
 fn code(s: &Syntax, text: &str, start: usize, mut restart: impl FnMut(usize) -> bool) -> Vec<Span> {
+    if s.shell_words { return shell(s, text, start, restart) }
     let mut out = vec![];
     let mut i = start;
     let mut prev_word: Option<&str> = None;
@@ -390,7 +392,7 @@ fn code(s: &Syntax, text: &str, start: usize, mut restart: impl FnMut(usize) -> 
             // Rust lifetimes ('a) are not strings.
             let lifetime = ch == '\'' && s.bang_macros && !rest[1..].chars().nth(1).is_some_and(|c| c == '\'') && !rest[1..].starts_with('\\');
             if !lifetime {
-                let end = string_end(text, i, ch);
+                let end = string_end(text, i, ch, false);
                 push(&mut out, i..end, Tok::String);
                 i = end;
                 prev_word = None;
@@ -398,14 +400,7 @@ fn code(s: &Syntax, text: &str, start: usize, mut restart: impl FnMut(usize) -> 
             }
         }
         if !s.sigil_vars.is_empty() && s.sigil_vars.contains(ch) {
-            let mut j = i + ch.len_utf8();
-            if text[j..].starts_with('{') {
-                j = text[j..].find('}').map_or(text.len(), |k| j + k + 1);
-            } else {
-                while let Some(c2) = text[j..].chars().next().filter(|c| is_ident(*c)) {
-                    j += c2.len_utf8();
-                }
-            }
+            let j = sigil_end(text, i + ch.len_utf8());
             if j > i + 1 {
                 push(&mut out, i..j, Tok::Type);
                 i = j;
@@ -431,7 +426,7 @@ fn code(s: &Syntax, text: &str, start: usize, mut restart: impl FnMut(usize) -> 
                 && w.chars().all(|c| "fFrRbBuU".contains(c))
                 && let Some(q) = next.filter(|q| s.quotes.contains(*q))
             {
-                let end = string_end(text, j, q);
+                let end = string_end(text, j, q, false);
                 push(&mut out, i..end, Tok::String);
                 i = end;
                 prev_word = None;
@@ -473,6 +468,95 @@ fn code(s: &Syntax, text: &str, start: usize, mut restart: impl FnMut(usize) -> 
     out
 }
 
+fn sigil_end(text: &str, start: usize) -> usize {
+    let rest = &text[start..];
+    if rest.starts_with('{') {
+        rest.find('}').map_or(text.len(), |i| start + i + 1)
+    } else {
+        rest.find(|ch| !is_ident(ch)).map_or(text.len(), |i| start + i)
+    }
+}
+
+fn shell(s: &Syntax, text: &str, start: usize, mut restart: impl FnMut(usize) -> bool) -> Vec<Span> {
+    let mut out = vec![];
+    let mut i = start;
+    let (mut command, mut word_start, mut options) = (true, true, true);
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
+        match ch {
+            '\\' if rest.starts_with("\\\n") || rest.starts_with("\\\r\n") => {
+                // A continued line keeps the current command and its argument position.
+                i += if rest.starts_with("\\\r") { 3 } else { 2 };
+            }
+            '\n' | ';' | '|' | '&' | '(' | ')' => {
+                (command, word_start, options) = (true, true, true);
+                i += 1;
+                if ch == '\n' && restart(i) { break }
+            }
+            '<' | '>' => { word_start = true; i += 1; }
+            ch if ch.is_whitespace() => { word_start = true; i += ch.len_utf8(); }
+            '#' if word_start => {
+                let end = rest.find('\n').map_or(text.len(), |n| i + n);
+                push(&mut out, i..end, Tok::Comment);
+                i = end;
+            }
+            '\'' | '"' | '`' | '$' | '\\' => {
+                let end = match ch {
+                    '\'' => rest[1..].find('\'').map_or(text.len(), |n| i + n + 2),
+                    '$' => sigil_end(text, i + 1),
+                    '\\' => i + 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+                    _ => string_end(text, i, ch, true),
+                };
+                if ch != '\\' && (ch != '$' || end > i + 1) {
+                    push(&mut out, i..end, if ch == '$' { Tok::Type } else { Tok::String });
+                }
+                if word_start { command = false; }
+                word_start = false;
+                i = end;
+            }
+            _ => {
+                let end = rest.find(|c: char| c.is_whitespace() || "\\'\"`$;|&()<>".contains(c)).unwrap_or(rest.len());
+                let word = &rest[..end];
+                if word_start {
+                    let name = word.split_once('=').map_or(word, |(name, _)| name);
+                    if command && name.len() < word.len() && name.starts_with(is_ident_start) && name.chars().all(is_ident) {
+                        push(&mut out, i..i + name.len(), Tok::Type);
+                    } else if command && s.keywords.contains(&word) {
+                        push(&mut out, i..i + end, Tok::Keyword);
+                        command = matches!(word, "if" | "then" | "elif" | "else" | "while" | "until" | "do");
+                    } else if !command && options && word == "--" {
+                        options = false;
+                    } else if !command && options && shell_option(name) {
+                        push(&mut out, i..i + name.len(), Tok::Attr);
+                    } else {
+                        let token = if s.literals.contains(&word) {
+                            Some(Tok::Literal)
+                        } else if word.trim_start_matches('-').starts_with(|c: char| c.is_ascii_digit()) && word.parse::<f64>().is_ok() {
+                            Some(Tok::Number)
+                        } else if command || s.builtins.contains(&word) {
+                            Some(Tok::BuiltIn)
+                        } else {
+                            None
+                        };
+                        if let Some(token) = token { push(&mut out, i..i + end, token); }
+                        command = false;
+                    }
+                }
+                word_start = false;
+                i += end;
+            }
+        }
+    }
+    out
+}
+
+fn shell_option(word: &str) -> bool {
+    word.strip_prefix("--").or_else(|| word.strip_prefix('-')).is_some_and(|name| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    })
+}
+
 fn markup(text: &str) -> Vec<Span> {
     let mut out = vec![];
     let mut i = 0;
@@ -498,7 +582,7 @@ fn markup(text: &str) -> Vec<Span> {
             while j < text.len() && !text[j..].starts_with('>') {
                 let c2 = text[j..].chars().next().unwrap();
                 if c2 == '"' || c2 == '\'' {
-                    let end = string_end(text, j, c2);
+                    let end = string_end(text, j, c2, false);
                     push(&mut out, j..end, Tok::String);
                     j = end;
                 } else if is_ident_start(c2) {
@@ -542,7 +626,7 @@ fn css(text: &str) -> Vec<Span> {
             '{' => depth += 1,
             '}' => depth -= 1,
             '"' | '\'' => {
-                let end = string_end(text, i, ch);
+                let end = string_end(text, i, ch, false);
                 push(&mut out, i..end, Tok::String);
                 i = end;
                 continue;
@@ -682,11 +766,29 @@ mod tests {
     }
 
     #[test]
+    fn shell_commands_and_options_follow_logical_lines() {
+        let text = "source .venv/bin/activate\n\
+                    python3 scripts/report.py \\\n  --format=csv -o 'reports/今日.csv' -- --filename\n\
+                    MODE=quiet ./generate-report \"$MODE\" && print-report ./dir/echo.py | head -n 3 # preview";
+        for lang in ["Bash", "Shell"] {
+            let actual: Vec<_> = spans(lang, text).into_iter().map(|(r, c, _)| (&text[r], c)).collect();
+            let expected = [
+                ("source", Tok::BuiltIn), ("python3", Tok::BuiltIn), ("--format", Tok::Attr), ("-o", Tok::Attr),
+                ("'reports/今日.csv'", Tok::String), ("MODE", Tok::Type), ("./generate-report", Tok::BuiltIn),
+                ("\"$MODE\"", Tok::String), ("print-report", Tok::BuiltIn), ("head", Tok::BuiltIn),
+                ("-n", Tok::Attr), ("3", Tok::Number), ("# preview", Tok::Comment),
+            ];
+            assert_eq!(actual, expected.map(|(s, t)| (s, color(t))), "{lang}");
+        }
+    }
+
+    #[test]
     fn edited_highlighting_matches_full_lexer_across_line_boundaries() {
         for (lang, text) in [
             ("Rust", "let 中文 = 1;\nfn\nname() {\n/* a\nb */\nlet x = '\n'a;\n}\nlet done = true;"),
             ("Python", "def\nf():\n    return \"\"\"a\nb\"\"\"\n# x\nprint(f\"{f()}\")\n"),
             ("JavaScript", "function\nf() {\n  let x = `a\nb`;\n}\nlet after = 2;"),
+            ("Bash", "report \\\r\n  --format \"a\nb\" \\\n  --output 今日.csv && print-report\n# next\necho $MODE"),
         ] {
             let original = incremental(lang, text, None).unwrap();
             for at in text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len())) {
