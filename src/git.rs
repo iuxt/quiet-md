@@ -18,7 +18,7 @@ pub(crate) struct GitPanel {
 }
 
 #[derive(Clone)]
-pub(crate) enum Action { Enable, Refresh, Configure, Commit, CommitAndPush, Push, Pull, StageAll, UnstageAll, Stage(String), Unstage(String), Discard(String), Clone(std::path::PathBuf) }
+pub(crate) enum Action { Enable, Refresh { report_error: bool }, Configure, Commit, Push, Pull, StageAll, UnstageAll, Stage(String), Unstage(String), Discard(String), Clone(std::path::PathBuf) }
 
 impl Workspace {
     pub(crate) fn init_git_panel(&mut self, cx: &mut Context<Self>) {
@@ -99,24 +99,20 @@ impl Workspace {
                         if writer.git_commit_restoring(&message, &mut restored)?.is_some() { tr("本地版本已保存", "Local version saved").to_string() }
                         else { tr("内容没有变化，无需新增提交", "No changes; no commit needed").to_string() }
                     },
-                    Action::CommitAndPush => {
-                        let outcome = writer.git_commit_and_push(&message, &auth, &mut restored)?;
-                        refresh_all = outcome.integrated;
-                        adopt_tree = refresh_all;
-                        match outcome.sync {
-                            Ok(()) if outcome.committed => tr("已提交并推送", "Committed and pushed").to_string(),
-                            Ok(()) => tr("已与远端同步", "Up to date with remote").to_string(),
-                            Err(error) => {
-                                sync_error = Some((outcome.committed, format!("{error:#}")));
-                                String::new()
-                            },
+                    Action::Refresh { report_error } => {
+                        if let Err(error) = repo.fetch_status(&auth) && report_error {
+                            sync_error = Some(format!("{error:#}"));
                         }
+                        String::new()
                     },
                     Action::Push => { repo.push(&auth)?; tr("已推送到远端", "Pushed to remote").to_string() },
-                    Action::Pull => {
-                        refresh_all = writer.git_pull(&auth)?;
-                        adopt_tree = refresh_all;
-                        tr("已与远端同步", "Up to date with remote").to_string()
+                    Action::Pull => match writer.git_pull(&auth) {
+                        Ok(changed) => {
+                            refresh_all = changed;
+                            adopt_tree = changed;
+                            tr("已与远端同步", "Up to date with remote").to_string()
+                        },
+                        Err(error) => { sync_error = Some(format!("{error:#}")); String::new() },
                     },
                     Action::StageAll => { writer.git_stage_all(true)?; String::new() },
                     Action::UnstageAll => { writer.git_stage_all(false)?; String::new() },
@@ -167,11 +163,8 @@ impl Workspace {
                         }
                     },
                 }
-                if let Some((committed, detail)) = sync_error {
-                    let detail = crate::settings::diagnostic(&detail);
-                    let error = if committed { crate::localized_format!("本地已提交，同步失败：{}", "Committed locally. Sync failed: {}", detail) }
-                        else { crate::localized_format!("同步失败：{}", "Sync failed: {}", detail) };
-                    w.show_toast_kind(ui::ToastKind::Error, &error, cx);
+                if let Some(error) = sync_error {
+                    w.show_toast_kind(ui::ToastKind::Error, &crate::settings::diagnostic(&error), cx);
                 }
                 if refresh_all || !restored.is_empty() {
                     let paths = (!refresh_all).then_some(&restored);

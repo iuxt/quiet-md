@@ -1,5 +1,5 @@
 //! Excalidraw files use local points. The vendored geometry uses world points.
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use base64::Engine as _;
 use crate::{model::Drawing, store};
 use quiet_excalidraw::core::{bounds::{Bounds, element_bounds}, element::Element, geometry::Point, scene::{BinaryFileData, Scene}};
@@ -269,6 +269,10 @@ impl DrawingScene {
     }
 
     pub(super) fn read_exported(path: &Path) -> Result<Self> {
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+            let bytes = store::read_bounded(path, MAX_SOURCE)?;
+            return Self::load(&obsidian_source(std::str::from_utf8(&bytes)?)?);
+        }
         use std::io::Read;
         let file = std::fs::File::open(path)?;
         let limit = if path.extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("excalidraw")) {
@@ -513,7 +517,94 @@ impl DrawingScene {
 }
 
 pub(crate) fn source_bytes(root: &Path, source: &str) -> Result<Vec<u8>> {
-    store::read_drawing_asset(root, source, MAX_SOURCE)
+    let bytes = store::read_drawing_asset(root, source, MAX_SOURCE)?;
+    if let Ok(text) = std::str::from_utf8(&bytes) && crate::markdown::is_obsidian_drawing(text) {
+        return obsidian_source(text);
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn prepare_import(path: &Path) -> Result<(Vec<u8>, u32, u32)> {
+    ensure!(path.is_file(), "drawing source is missing");
+    let doc = DrawingScene::read_exported(path)?;
+    let (w, h) = doc.preview_dimensions()?;
+    let source = doc.json()?;
+    ensure!(source.len() as u64 <= MAX_SOURCE, SceneLimit::Source);
+    Ok((source, w, h))
+}
+
+fn obsidian_source(text: &str) -> Result<Vec<u8>> {
+    ensure!(crate::markdown::is_obsidian_drawing(text), "expected an Obsidian drawing");
+    let drawing = text.rsplit_once("\n## Drawing").or_else(|| text.rsplit_once("\n# Drawing"));
+    let mut lines = drawing.map_or(text, |(_, section)| section).lines();
+    // Older Quiet.md imports saved compressed-json as a plain code fence.
+    let kind = lines.find_map(|line| {
+        let info = line.trim().strip_prefix("```")?;
+        (matches!(info, "json" | "compressed-json") || drawing.is_some() && info.is_empty()).then_some(info)
+    }).context("Obsidian drawing has no scene")?;
+    let mut payload = String::new();
+    for line in lines {
+        if matches!(line.trim(), "```" | "```%%") {
+            return if kind == "json" || kind.is_empty() && payload.trim_start().starts_with('{') {
+                Ok(payload.into_bytes())
+            } else { lz_string(payload.bytes()) };
+        }
+        if !payload.is_empty() { payload.push('\n'); }
+        payload.push_str(line);
+    }
+    anyhow::bail!("Obsidian drawing has an incomplete scene")
+}
+
+// Obsidian Excalidraw uses LZ-String Base64 over UTF-16. Store dictionary
+// entries as a prefix and final code unit so expansion stays bounded.
+fn lz_string(input: impl Iterator<Item = u8>) -> Result<Vec<u8>> {
+    let mut bits = input.filter_map(|b| match b {
+        b'A'..=b'Z' => Some(b - b'A'), b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52), b'+' => Some(62), b'/' => Some(63), _ => None,
+    }).flat_map(|b| (0..6).rev().map(move |shift| usize::from((b >> shift) & 1)));
+    let invalid = || anyhow!("invalid compressed Excalidraw scene");
+    let mut read = |n: u32| -> Result<usize> {
+        (0..n).try_fold(0, |word, i| Ok(word | (bits.next().ok_or_else(invalid)? << i)))
+    };
+    let limit = MAX_SOURCE as usize;
+    let first = match read(2)? { 0 => read(8)?, 1 => read(16)?, _ => return Err(invalid()) } as u16;
+    let mut dict = vec![(0, 0); 3];
+    dict.push((0, first));
+    let mut out = vec![first];
+    let mut prev = 3;
+    let mut width = 3;
+    loop {
+        let mut code = read(width)?;
+        if code == 2 { break }
+        if code < 2 {
+            let unit = read(if code == 0 { 8 } else { 16 })? as u16;
+            code = dict.len();
+            dict.push((0, unit));
+            if dict.len() == 1 << width { width += 1; }
+        }
+        ensure!(code <= dict.len(), "invalid compressed Excalidraw scene");
+        let starts_with_prev = code == dict.len();
+        let start = out.len();
+        let mut entry = if starts_with_prev { prev } else { code };
+        while entry != 0 {
+            ensure!(out.len() < limit, SceneLimit::Source);
+            let (prefix, unit) = dict[entry];
+            out.push(unit);
+            entry = prefix;
+        }
+        out[start..].reverse();
+        let first = out[start];
+        if starts_with_prev {
+            ensure!(out.len() < limit, SceneLimit::Source);
+            out.push(first);
+        }
+        dict.push((prev, first));
+        if dict.len() == 1 << width { width += 1; }
+        prev = code;
+    }
+    let decoded = String::from_utf16(&out)?.into_bytes();
+    ensure!(decoded.len() <= limit, SceneLimit::Source);
+    Ok(decoded)
 }
 
 fn legacy_png(root: &Path, preview: &str) -> Result<Vec<u8>> {
@@ -923,5 +1014,19 @@ mod tests {
         assert_eq!(stored.grid_size, 35.);
         assert_eq!(stored.grid_step, 7);
         assert!(stored.grid_enabled);
+    }
+
+    #[test]
+    fn obsidian_drawing_decodes_lz_string_and_plain_json() {
+        let scene = r#"{"type":"excalidraw","version":2,"elements":[],"appState":{"name":"中文 🚀"}}"#;
+        let encoded = "N4IgLgngDgpiBcIYA8DGBDANgSwCYCd0B3EAGhADcZ8BnbAewDsEAmcmTGAWxkbBoQBtALrl0UKAGUw6MHHihG6HghCBaOUDhpgAJAvBuAAvZABfQ0A=";
+        let (a, b) = encoded.split_at(60);
+        for (kind, payload) in [("json", scene.to_string()), ("compressed-json", format!("{a}\r\n{b}")), ("", encoded.to_string())] {
+            let text = format!("---\nexcalidraw-plugin: parsed\n---\n# Excalidraw Data\n\n%%\n## Drawing\n```{kind}\n{payload}\n```\n%%\n");
+            let decoded = obsidian_source(&text).unwrap();
+            assert_eq!(decoded, scene.as_bytes());
+            assert!(DrawingScene::load(&decoded).is_ok());
+        }
+        assert!(lz_string(encoded[..60].bytes()).is_err());
     }
 }

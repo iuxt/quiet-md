@@ -100,7 +100,7 @@ pub struct Config {
 #[derive(Clone, Debug)]
 pub struct Change { pub path: String, pub kind: char, pub staged: bool, pub unstaged: bool, pub auto_restore: bool }
 #[derive(Clone, Debug, Default)]
-pub struct Status { pub branch: String, pub remote: String, pub head: Option<String>, pub changes: Vec<Change> }
+pub struct Status { pub branch: String, pub remote: String, pub head: Option<String>, pub changes: Vec<Change>, pub ahead: usize, pub behind: usize }
 impl Status {
     pub fn visible_changes(&self) -> impl Iterator<Item = &Change> { self.changes.iter().filter(|c| !c.auto_restore) }
 }
@@ -203,7 +203,30 @@ impl LibraryRepo {
         Ok(Worktree { id: index.write_tree_to(&self.repo)?, placeholders })
     }
 
-    pub fn status(&self) -> Result<Status> { Ok(self.status_and_worktree()?.0) }
+    pub fn status(&self) -> Result<Status> {
+        let mut status = self.status_and_worktree()?.0;
+        let head = status.head.as_deref().and_then(|id| Oid::from_str(id).ok());
+        (status.ahead, status.behind) = self.commit_counts(&status.remote, &status.branch, head).unwrap_or_default();
+        Ok(status)
+    }
+
+    fn commit_counts(&self, remote: &str, branch: &str, head: Option<Oid>) -> Result<(usize, usize)> {
+        let Some(tracking) = self.tracking_ref(remote, branch)? else { return Ok((0, 0)) };
+        let upstream = match self.repo.refname_to_id(&tracking) {
+            Ok(id) => Some(id),
+            Err(e) if e.code() == git2::ErrorCode::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        match (head, upstream) {
+            (Some(head), Some(upstream)) => Ok(self.repo.graph_ahead_behind(head, upstream)?),
+            (Some(id), None) | (None, Some(id)) => {
+                let mut walk = self.repo.revwalk()?; walk.push(id)?;
+                let count = walk.try_fold(0, |count, id| id.map(|_| count + 1))?;
+                Ok(if head.is_some() { (count, 0) } else { (0, count) })
+            },
+            (None, None) => Ok((0, 0)),
+        }
+    }
 
     fn status_and_worktree(&self) -> Result<(Status, Worktree)> {
         let config = self.config()?;
@@ -213,7 +236,7 @@ impl LibraryRepo {
         let after = self.repo.find_tree(working.id)?;
         let index = self.index_tree()?;
         let changes = self.changes_between(before.as_ref(), &index, &after)?;
-        Ok((Status { branch: config.branch, remote: config.remote, head: head.map(|c| c.id().to_string()), changes }, working))
+        Ok((Status { branch: config.branch, remote: config.remote, head: head.map(|c| c.id().to_string()), changes, ..Default::default() }, working))
     }
 
     fn validate_commit_assets(&self, files: &BTreeMap<String, Oid>, before: Option<&git2::Tree<'_>>) -> Result<()> {
@@ -408,6 +431,24 @@ impl LibraryRepo {
         Ok(())
     }
 
+    /// Refresh the comparison without checking out notes or downloading LFS objects.
+    pub fn fetch_status(&self, auth: &Auth) -> Result<()> {
+        let config = self.config()?;
+        let Some(tracking) = self.tracking_ref(&config.remote, &config.branch)? else { return Ok(()) };
+        validate_remote(&config.remote)?;
+        let target = self.download_branch(&config, auth)?;
+        ensure!(self.config()? == config, "同步期间本地文档库发生变化，请重试");
+        if let Some(id) = target {
+            self.repo.reference(&tracking, id, true, "Quiet.md: refresh Git status")?;
+        } else if let Ok(mut reference) = self.repo.find_reference(&tracking) { reference.delete()?; }
+        Ok(())
+    }
+
+    fn tracking_ref(&self, remote: &str, branch: &str) -> Result<Option<String>> {
+        let named = !remote.is_empty() && self.repo.config()?.get_string("remote.origin.url").is_ok_and(|url| url == remote);
+        Ok((named && !self.repo.head_detached()?).then(|| format!("refs/remotes/origin/{branch}")))
+    }
+
     /// Fast-forward only. Fetch/LFS failures never change current files or HEAD.
     pub fn pull(&self, auth: &Auth) -> Result<bool> { self.pull_from_remote(auth, false) }
 
@@ -424,7 +465,7 @@ impl LibraryRepo {
         // Re-check after network I/O; callers also hold the Store write lock.
         let working = self.pull_worktree()?.context("拉取期间本地内容发生变化，未覆盖文章")?;
         ensure!(self.config()? == pull.config && self.head_oid() == pull.previous, "拉取期间本地内容发生变化，未覆盖文章");
-        self.apply_pull(pull, working)?;
+        self.apply_pull(&pull, working)?;
         Ok(true)
     }
 
@@ -475,11 +516,18 @@ impl LibraryRepo {
     pub(crate) fn apply_auto_pull(&self, pull: PreparedPull) -> Result<bool> {
         if self.root != pull.root || self.config()? != pull.config || self.head_oid() != pull.previous { return Ok(false) }
         let Some(working) = self.pull_worktree()? else { return Ok(false) };
-        self.apply_pull(pull, working)?;
+        self.apply_pull(&pull, working)?;
+        if let Ok(Some(tracking)) = self.tracking_ref(&pull.config.remote, &pull.config.branch) {
+            let previous = self.repo.refname_to_id(&tracking).unwrap_or(Oid::ZERO_SHA1);
+            // A manual refresh may have observed a newer tip during the download.
+            if previous == Oid::ZERO_SHA1 || self.repo.graph_descendant_of(pull.target, previous).unwrap_or(false) {
+                let _ = self.repo.reference_matching(&tracking, pull.target, true, previous, "Quiet.md: automatic pull");
+            }
+        }
         Ok(true)
     }
 
-    fn apply_pull(&self, pull: PreparedPull, working: Worktree) -> Result<()> {
+    fn apply_pull(&self, pull: &PreparedPull, working: Worktree) -> Result<()> {
         let tree = self.repo.find_commit(pull.target)?.tree()?;
         let before = tree_files(&self.repo, &self.repo.find_tree(working.id)?)?;
         let after = tree_files(&self.repo, &tree)?;

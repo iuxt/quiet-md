@@ -53,7 +53,10 @@ impl Workspace {
     /// Open Markdown files where they are (the last one shows); anything
     /// else is imported as before.
     pub fn open_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        let (md, other): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| is_markdown_path(p));
+        if paths.iter().any(|p| crate::markdown::is_excalidraw_path(p)) {
+            self.show_toast_kind(ToastKind::Error, tr("请在文档中嵌入 Excalidraw 画板", "Embed the Excalidraw drawing in a document"), cx);
+        }
+        let (md, other): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().filter(|p| !crate::markdown::is_excalidraw_path(p)).cloned().partition(|p| is_markdown_path(p));
         if !other.is_empty() { self.import_paths(&other, None, true, window, cx); }
         let mut last = None;
         for p in &md {

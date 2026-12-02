@@ -113,24 +113,43 @@ impl Store {
     pub(super) fn list_virtual(&mut self, locked: bool) -> Vec<Entry> {
         if locked && let Err(error) = self.adopt_virtual_notes() { self.warnings.push(format!("读取正文目录失败：{error}")); }
         let mut out = vec![]; let mut reparsed = false;
+        let mut drawings = HashSet::new();
+        let mut drawing_parents = HashSet::new();
         let mut ids: Vec<_> = self.index.keys().cloned().collect(); ids.sort();
         for id in ids {
             let meta = self.index[&id].clone();
             let path = self.path(&id);
             let stamp = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
             let parsed = self.parsed.get(&id).filter(|c| stamp == Some((c.0, c.1))).map(|c| c.2.clone())
-                .or_else(|| std::fs::read_to_string(&path).ok().and_then(|text| self.parse_doc(&id, &text).ok()).map(|doc| {
-                    let parsed = Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: doc.plain_text().into(), reminders: doc.reminders(), links: doc.doc_links() };
+                .or_else(|| std::fs::read_to_string(&path).ok().and_then(|text| {
+                    let parsed = if meta.markdown && (crate::markdown::is_excalidraw_path(&path) || crate::markdown::is_obsidian_drawing(&text)) {
+                        Parsed { drawing: true, ..Default::default() }
+                    } else {
+                        let doc = self.parse_doc(&id, &text).ok()?;
+                        Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: doc.plain_text().into(), reminders: doc.reminders(), links: doc.doc_links(), drawing: false }
+                    };
                     if let Some((time, len)) = stamp { self.parsed.insert(id.clone(), (time, len, parsed.clone())); reparsed = true; }
-                    parsed
-                })).unwrap_or(Parsed { title: String::new(), icon: None, body: Default::default(), reminders: vec![], links: vec![] });
+                    Some(parsed)
+                })).unwrap_or_default();
+            if parsed.drawing {
+                if let Some(parent) = meta.parent { drawing_parents.insert(parent); }
+                drawings.insert(id);
+                continue;
+            }
             if meta.local() && stamp.is_none() { continue }
             let title = if meta.local() { self.markdown_title(&id) } else { meta.name.clone().unwrap_or(parsed.title) };
             out.push(Entry { id, meta, title, icon: parsed.icon, body: parsed.body, reminders: parsed.reminders, links: parsed.links });
         }
         let cached = self.parsed.len();
-        let seen: HashSet<_> = out.iter().map(|e| e.id.as_str()).collect(); self.parsed.retain(|id, _| seen.contains(id.as_str()));
+        let seen: HashSet<_> = out.iter().map(|e| e.id.as_str()).chain(drawings.iter().map(String::as_str)).collect();
+        self.parsed.retain(|id, _| seen.contains(id.as_str()));
         if reparsed || self.parsed.len() != cached { let _ = self.save_parsed(); }
+        let visible_parents: HashSet<_> = out.iter().filter_map(|e| e.meta.parent.clone()).collect();
+        out.retain(|e| !drawing_parents.contains(&e.id) || !e.title.eq_ignore_ascii_case("Excalidraw")
+            || !e.body.trim().is_empty() || visible_parents.contains(&e.id)
+            || !self.load(&e.id).is_ok_and(|doc| doc.icon.is_none() && doc.cover.is_none() && doc.blocks.iter().all(|b| {
+                matches!(b.kind, crate::model::BlockKind::Text) && b.text.is_empty() && b.children.is_empty()
+            })));
         out
     }
 
@@ -165,6 +184,7 @@ impl Store {
             let id = uuid::Uuid::parse_str(&stem).map(|u| u.to_string()).unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
             anyhow::ensure!(!self.index.contains_key(&id) && !self.trash.contains_key(&id), "正文 UUID 冲突，未覆盖：{id}");
             let text = std::fs::read_to_string(entry.path())?;
+            if markdown && (crate::markdown::is_excalidraw_path(&entry.path()) || crate::markdown::is_obsidian_drawing(&text)) { continue }
             let title = if markdown { stem } else { docxml::parse(&text)?.title.text };
             let rel = format!("{NOTES}/{id}.{}", if markdown { "md" } else { "xml" });
             if rel != format!("{NOTES}/{name}") {
@@ -227,6 +247,32 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn previously_imported_excalidraw_sources_remain_available_only_as_embeds() {
+        let root = std::env::temp_dir().join(format!("quiet-embedded-drawing-{}", uuid::Uuid::new_v4()));
+        let mut store = Store::open_at(root.clone()).unwrap();
+        let folder = store.create_from_in(&Document { title: crate::model::RichText::plain("Excalidraw"), ..Default::default() }, None).unwrap();
+        let source = crate::markdown::parse_file("source", "Sketch.excalidraw", None);
+        let source_id = store.create_markdown_in(&source, "---\nexcalidraw-plugin: parsed\n---\n\n", Some(&folder)).unwrap();
+        let note = crate::markdown::parse_file("![[Excalidraw/Sketch.excalidraw]]", "Note", None);
+        let note_id = store.create_markdown(&note, "").unwrap();
+        let manifest = std::fs::read(root.join(FILE)).unwrap();
+        let source_path = store.path(&source_id);
+        let before = std::fs::read(&source_path).unwrap();
+        drop(store);
+        for _ in 0..2 {
+            let mut reopened = Store::open_at(root.clone()).unwrap();
+            let listed = reopened.list();
+            assert_eq!(listed.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [note_id.as_str()]);
+            assert!(reopened.load(&source_id).is_err());
+            let loaded = reopened.load(&note_id).unwrap();
+            assert!(matches!(&loaded.blocks[0].kind, crate::model::BlockKind::Drawing(d) if d.source == format!("Notes/{source_id}.md")));
+        }
+        assert_eq!(std::fs::read(&source_path).unwrap(), before);
+        assert_eq!(std::fs::read(root.join(FILE)).unwrap(), manifest);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn interrupted_adoption_restores_original_markdown_title() {
         let root = std::env::temp_dir().join(format!("quiet-adoption-{}", uuid::Uuid::new_v4()));

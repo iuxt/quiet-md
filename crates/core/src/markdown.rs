@@ -191,10 +191,11 @@ impl<'a> Writer<'a> {
     }
 
     fn drawing(&mut self, d: &Drawing) -> String {
+        if self.opts.in_place && !d.source.is_empty() {
+            return format!("![Excalidraw {}x{}]({})", d.width, d.height, link_target(&self.keep(&d.source, false)));
+        }
         let (preview, source) = if self.opts.in_place {
-            let preview = (!d.preview.is_empty()).then(|| self.keep(&d.preview, true));
-            let source = (!d.source.is_empty()).then(|| self.keep(&d.source, false));
-            (preview, source)
+            ((!d.preview.is_empty()).then(|| self.keep(&d.preview, true)), None)
         } else if let Some(dir) = self.opts.assets && (!d.source.is_empty() || !d.preview.is_empty()) {
             let plan = if let Some(n) = self.drawings.iter().position(|p| p.drawing.source == d.source && p.drawing.preview == d.preview) {
                 &self.drawings[n]
@@ -327,6 +328,27 @@ pub fn front_matter(text: &str) -> (&str, &str) {
     ("", text)
 }
 
+pub fn is_excalidraw_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("excalidraw"))
+        || path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.to_ascii_lowercase().ends_with(".excalidraw.md"))
+}
+
+pub fn is_obsidian_drawing(text: &str) -> bool {
+    front_matter(text.trim_start_matches('\u{feff}')).0.lines()
+        .any(|line| line.split_once(':').is_some_and(|(key, _)| key.trim_end() == "excalidraw-plugin"))
+}
+
+/// Probe only the leading front matter when deciding whether to open a file as a note.
+pub fn is_drawing_file(path: &Path) -> bool {
+    use std::io::Read;
+    if is_excalidraw_path(path) { return true }
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) || !path.is_file() { return false }
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mut head = Vec::new();
+    let _ = file.take(8192).read_to_end(&mut head);
+    is_obsidian_drawing(&String::from_utf8_lossy(&head))
+}
+
 /// `%20` and friends in a link.
 pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -378,6 +400,10 @@ const PICTURES: [&str; 6] = ["jpeg", "jpg", "png", "gif", "webp", "bmp"];
 /// `root` (the folder being imported). What can't be found or shown
 /// (`![[page#heading]]`, a missing file, an svg) stays the text it was.
 pub fn wiki_images(blocks: &mut [Block], page_dir: &Path, root: Option<&Path>) {
+    wiki_assets(blocks, page_dir, root, |_| None);
+}
+
+pub fn wiki_assets(blocks: &mut [Block], page_dir: &Path, root: Option<&Path>, mut drawing: impl FnMut(&Path) -> Option<Drawing>) {
     let vault = page_dir.ancestors().find(|d| d.join(".obsidian").is_dir()).or(root);
     let attachments = vault.and_then(|v| {
         let app: serde_json::Value = serde_json::from_slice(&std::fs::read(v.join(".obsidian/app.json")).ok()?).ok()?;
@@ -385,7 +411,7 @@ pub fn wiki_images(blocks: &mut [Block], page_dir: &Path, root: Option<&Path>) {
         Some(match f.strip_prefix("./") { Some(r) => page_dir.join(r), None if f == "." => page_dir.to_path_buf(), None => v.join(f.trim_start_matches('/')) })
     });
     let mut by_name: Option<std::sync::Arc<Names>> = None;
-    wiki_walk(blocks, &mut |name| {
+    let mut find = |name: &str| {
         let p = Path::new(name);
         let found = [Some(page_dir), attachments.as_deref(), vault].into_iter().flatten().map(|d| d.join(p)).find(|p| p.is_file());
         found.or_else(|| {
@@ -394,14 +420,30 @@ pub fn wiki_images(blocks: &mut [Block], page_dir: &Path, root: Option<&Path>) {
             let names: &Names = names;
             match names.get(&p.file_name()?.to_string_lossy().to_lowercase())?.as_slice() { [one] => Some(one.clone()), _ => None }
         })
+    };
+    wiki_embeds(blocks, &mut |name, width| {
+        let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+        if PICTURES.contains(&ext.as_str()) {
+            let path = find(name)?;
+            return Some(BlockKind::Image { src_kind: "src".into(), src: path.to_string_lossy().into_owned(), width, height: None, caption: None, crop: None });
+        }
+        let path = find(name).or_else(|| find(&format!("{name}.md")))?;
+        if !is_drawing_file(&path) { return None }
+        let mut drawing = drawing(&path)?;
+        if let Some(width) = width {
+            let w = (width.clamp(16., 640.) * 2.) as u32;
+            drawing.height = (w as f32 * drawing.height as f32 / drawing.width as f32).round().clamp(1., 8192.) as u32;
+            drawing.width = w;
+        }
+        Some(BlockKind::Drawing(drawing))
     });
 }
 
-fn wiki_walk(blocks: &mut [Block], find: &mut dyn FnMut(&str) -> Option<PathBuf>) {
+pub(crate) fn wiki_embeds(blocks: &mut [Block], resolve: &mut dyn FnMut(&str, Option<f32>) -> Option<BlockKind>) {
     for b in blocks.iter_mut() {
-        wiki_walk(&mut b.children, find);
+        wiki_embeds(&mut b.children, resolve);
         if let BlockKind::Table(t) = &mut b.kind {
-            for cell in t.rows.iter_mut().flatten() { wiki_walk(&mut cell.blocks, find); }
+            for cell in t.rows.iter_mut().flatten() { wiki_embeds(&mut cell.blocks, resolve); }
         }
         if !matches!(b.kind, BlockKind::Text) { continue; }
         let Some(inner) = b.text.text.trim().strip_prefix("![[").and_then(|r| r.strip_suffix("]]")) else { continue };
@@ -409,13 +451,29 @@ fn wiki_walk(blocks: &mut [Block], find: &mut dyn FnMut(&str) -> Option<PathBuf>
         // `![[page#heading]]` embeds part of a page, not a file.
         let name = name.trim();
         if name.is_empty() || name.contains(['#', '^']) || name.contains("]]") { continue; }
-        let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-        if !PICTURES.contains(&ext.as_str()) { continue; }
-        let Some(path) = find(name) else { continue };
         // `|300` or `|300x200`: the width.
         let width = size.and_then(|s| s.trim().split('x').next()?.trim().parse::<f32>().ok()).filter(|w| *w > 0.);
-        b.kind = BlockKind::Image { src_kind: "src".into(), src: path.to_string_lossy().into_owned(), width, height: None, caption: None, crop: None };
-        b.text = RichText::default();
+        if let Some(kind) = resolve(name, width) {
+            b.kind = kind;
+            b.text = RichText::default();
+        }
+    }
+}
+
+fn drawing_embeds(blocks: &mut [Block]) {
+    for b in blocks {
+        drawing_embeds(&mut b.children);
+        if let BlockKind::Table(t) = &mut b.kind {
+            for cell in t.rows.iter_mut().flatten() { drawing_embeds(&mut cell.blocks); }
+        }
+        let BlockKind::Image { src, caption, .. } = &b.kind else { continue };
+        let dimensions = caption.as_deref().and_then(|alt| alt.strip_prefix("Excalidraw ")).and_then(|size| size.split_once('x'))
+            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?.clamp(1, 8192), h.parse::<u32>().ok()?.clamp(1, 8192))));
+        let path = Path::new(src);
+        if src.contains("://") || !(is_excalidraw_path(path)
+            || dimensions.is_some() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"))) { continue; }
+        let (width, height) = dimensions.unwrap_or((960, 540));
+        b.kind = BlockKind::Drawing(Drawing { source: src.clone(), preview: String::new(), width, height });
     }
 }
 
@@ -462,6 +520,7 @@ pub fn parse_file(text: &str, title: &str, base: Option<&Path>) -> Document {
     if let Some(dir) = base {
         resolve_images(&mut blocks, dir);
     }
+    drawing_embeds(&mut blocks);
     if blocks.is_empty() {
         blocks.push(Block::text(""));
     }

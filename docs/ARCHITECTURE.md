@@ -13,7 +13,7 @@ Quiet.md 是一个单进程 GPUI 应用（Rust，约 4 万行）。一篇文档�
 
 打开文档库时，`Store::open_library_at` 在存储布局就绪后，用 Store 写锁初始化缺失的本地 Git 仓库。`git.rs` 通过内嵌 libgit2 完成提交、历史、推送、克隆和快进拉取；`git/lfs.rs` 实现资源的 LFS 指针、对象缓存与 HTTP 传输，`git/transport.rs` 处理 SSH 私钥认证、LFS SSH 认证与按 URL 匹配的 CA 配置；`git_store.rs` 负责 Store 写锁和历史文档读取。打开文档库和同步 Git 时校验 `quiet.json` 的 `version` 字段。配置界面在 `src/git.rs`，变更列表与只读对比在 `src/git_panel.rs`（XML 按块保留格式，文本与源码按行）。Git 操作在后台执行，无需系统 Git / Git LFS。`src/git/auto_pull.rs` 为文档库维护一个定时器。下载期间编辑照常进行，应用远端版本前检查各窗口的编辑状态，并在 Store 写锁内重新核对 Git 配置、HEAD 和工作区。详见 [GIT.md](GIT.md)。
 
-「提交并推送」完成本地提交后，由 `git/sync.rs` 在 Git 对象库里准备快进或逐个重放本地提交。整合时按笔记 UUID 一起比较清单记录和正文，再把暂存区和工作区的剩余改动应用到新版本。验证通过后只写入有变化的文件，再更新暂存区和分支引用，最后上传 LFS 对象和推送分支。
+Git 变更页比较本地分支和远端跟踪引用，分别显示待推送、待拉取的提交数。刷新状态只获取 Git 对象和远端分支引用，拉取时才下载 LFS 对象和更新文档。
 
 ```
 main.rs ─ 窗口

@@ -132,8 +132,8 @@ impl Editor {
                     2 => ed.edit_drawing(id, window, cx),
                     _ => {}
                 }))
-                .child(div().flex().items_center().gap(px(5.)).pt(px(4.)).text_size(px(12.)).text_color(Theme::text_caption())
-                    .child(ui::icon("pen-line", 13., Theme::text_caption())).child(tr("编辑画板", "Edit drawing"))))
+                .when(!self.markdown, |d| d.child(div().flex().items_center().gap(px(5.)).pt(px(4.)).text_size(px(12.)).text_color(Theme::text_caption())
+                    .child(ui::icon("pen-line", 13., Theme::text_caption())).child(tr("编辑画板", "Edit drawing")))))
             .into_any_element()
     }
 }
@@ -481,7 +481,7 @@ impl DrawingEditor {
         cx.notify();
         let picked = crate::devtools::take_pick();
         let rx = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false,
-            prompt: Some(tr("导入 Excalidraw", "Import Excalidraw").into()), extensions: Some(["excalidraw", "json", "png", "svg"].map(Into::into).to_vec()) }));
+            prompt: Some(tr("导入 Excalidraw", "Import Excalidraw").into()), extensions: Some(["excalidraw", "json", "png", "svg", "md"].map(Into::into).to_vec()) }));
         cx.spawn_in(window, async move |this, cx| {
             let paths = match rx { Some(rx) => rx.await.ok().and_then(Result::ok).flatten(), None => picked };
             let doc = if let Some(path) = paths.and_then(|p| p.into_iter().next()) {
@@ -528,7 +528,7 @@ impl DrawingEditor {
                 let mut images = Vec::new();
                 for path in &paths {
                     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-                    if paths.len() == 1 && matches!(ext.as_str(),"excalidraw"|"json"|"svg"|"png") {
+                    if paths.len() == 1 && matches!(ext.as_str(),"excalidraw"|"json"|"svg"|"png"|"md") {
                         match DrawingScene::read_exported(path) {
                             Ok(doc) => return Ok((Some(doc),images)),
                             Err(e) if e.is::<drawing_scene::NoEmbeddedScene>() => {}

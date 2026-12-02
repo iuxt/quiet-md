@@ -429,6 +429,43 @@ fn commits_use_lfs_pointers_and_history_tracks_ids_across_moves() {
 }
 
 #[test]
+fn status_counts_commits_to_push_and_pull() {
+    let server = Library::new(); let bare = Repository::init_bare(&server.0).unwrap();
+    let first = Library::new(); let mut a = first.store(); a.enable_git().unwrap();
+    let repo = first.git(); let auth = Auth::default();
+    let counts = |repo: &LibraryRepo| { let status = repo.status().unwrap(); (status.ahead, status.behind) };
+    repo.configure(&Config { name: "Test".into(), email: "test@example.invalid".into(), ..Default::default() }).unwrap();
+    let id = a.create_from(&doc("Original")).unwrap();
+    repo.commit("initial").unwrap();
+    assert_eq!(counts(&repo), (0, 0));
+    configure(&repo, &server.0);
+    repo.fetch_status(&auth).unwrap();
+    assert_eq!(counts(&repo), (1, 0));
+    repo.push(&auth).unwrap();
+    assert_eq!(counts(&repo), (0, 0));
+    bare.set_head("refs/heads/main").unwrap();
+
+    let second = Library::new(); let peer = LibraryRepo::clone_into(server.0.to_str().unwrap(), &second.0, &auth).unwrap();
+    let mut b = second.store(); configure(&peer, &server.0);
+    assert_eq!(counts(&peer), (0, 0));
+    for name in ["Remote edit", "Another remote edit"] { a.rename(&id, name).unwrap(); repo.commit(name).unwrap(); }
+    assert_eq!(counts(&repo), (2, 0));
+    repo.push(&auth).unwrap();
+    let original = peer.head_oid();
+    peer.fetch_status(&auth).unwrap();
+    assert_eq!(counts(&peer), (0, 2));
+    assert_eq!(peer.head_oid(), original);
+    assert_eq!(b.load(&id).unwrap().title.text, "Original");
+    assert!(b.git_pull(&auth).unwrap());
+    assert_eq!(counts(&peer), (0, 0));
+
+    b.rename(&id, "Local edit").unwrap(); peer.commit("local").unwrap();
+    a.rename(&id, "Remote edit after pull").unwrap(); repo.commit("remote").unwrap(); repo.push(&auth).unwrap();
+    peer.fetch_status(&auth).unwrap();
+    assert_eq!(counts(&peer), (1, 1));
+}
+
+#[test]
 fn local_push_clone_pull_and_divergence_keep_documents_and_resources_safe() {
     let server = Library::new(); Repository::init_bare(&server.0).unwrap();
     let first = Library::new(); let mut a = first.store(); a.enable_git().unwrap();
@@ -633,6 +670,8 @@ fn automatic_pull_uses_saved_settings_and_rechecks_the_worktree_before_applying(
     let pending = cloned.prepare_auto_pull(&auth).unwrap().unwrap();
     assert!(b.git_apply_auto_pull(pending).unwrap());
     assert_eq!(b.load(&id).unwrap().title.text, "Remote update");
+    let status = cloned.status().unwrap();
+    assert_eq!((status.ahead, status.behind), (0, 0));
     assert!(cloned.prepare_auto_pull(&auth).unwrap().is_none());
 }
 

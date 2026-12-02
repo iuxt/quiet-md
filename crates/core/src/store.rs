@@ -253,8 +253,8 @@ pub struct Store {
 struct ManifestCache { bytes: Vec<u8>, manifest: Arc<Manifest> }
 
 /// The parts of an `Entry` that come from the document file.
-#[derive(Clone)]
-struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, reminders: Vec<crate::model::InlineReminder>, links: Vec<crate::model::DocLink> }
+#[derive(Clone, Default)]
+struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, reminders: Vec<crate::model::InlineReminder>, links: Vec<crate::model::DocLink>, drawing: bool }
 
 /// `Store::parsed` kept between launches (#170): reading every document again
 /// on launch took ~0.45 s a file on Windows, where each read is scanned. By
@@ -262,7 +262,7 @@ struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, 
 /// are this machine's mtimes, so it lives in the cache folder, not in the
 /// (possibly synced) library. Bump `PARSED_CACHE` when what `list` takes from
 /// a file changes; a release discards it anyway.
-const PARSED_CACHE: u32 = 2;
+const PARSED_CACHE: u32 = 3;
 
 #[derive(Clone, Default)]
 struct ParsedDisk { generation: Option<String>, stamps: HashMap<String, (std::time::SystemTime, u64)>, deltas: HashSet<PathBuf> }
@@ -282,6 +282,7 @@ struct CachedDoc {
     body: String,
     reminders: Vec<(i64, i64, bool, bool)>,
     links: Vec<(String, usize, Vec<(String, Option<String>)>)>,
+    drawing: bool,
 }
 
 fn parsed_cache_version() -> String { format!("{}-{PARSED_CACHE}", env!("CARGO_PKG_VERSION")) }
@@ -542,11 +543,19 @@ impl Store {
 
     /// A new drawing gets its own source path; later edits update that file.
     pub fn save_drawing(root: &Path, source: &[u8], width: u32, height: u32) -> Result<crate::model::Drawing> {
+        let _lock = Self::lock(root)?;
         let id = uuid::Uuid::new_v4();
         Self::write_drawing(root, &format!("{DRAWING}/{id}.excalidraw"), source, width, height, None)
     }
 
+    pub fn save_imported_drawing(&mut self, source: &[u8], width: u32, height: u32) -> Result<crate::model::Drawing> {
+        let _lock = self.begin_write()?;
+        let id = uuid::Uuid::new_v4();
+        Self::write_drawing(&self.root, &format!("{DRAWING}/{id}.excalidraw"), source, width, height, None)
+    }
+
     pub fn update_drawing(root: &Path, path: &str, previous: &crate::git::Pointer, source: &[u8], width: u32, height: u32) -> Result<crate::model::Drawing> {
+        let _lock = Self::lock(root)?;
         Self::write_drawing(root, path, source, width, height, Some(previous))
     }
 
@@ -570,7 +579,6 @@ impl Store {
     fn write_drawing(root: &Path, path: &str, source: &[u8], width: u32, height: u32, previous: Option<&crate::git::Pointer>) -> Result<crate::model::Drawing> {
         let (dir, name) = path.split_once('/').context("invalid drawing path")?;
         anyhow::ensure!(dir == DRAWING && !name.contains('/') && name.ends_with(".excalidraw"), "invalid drawing path");
-        let _lock = Self::lock(root)?;
         let file = crate::git::safe_path(root, path)?;
         if let Some(previous) = previous {
             let current = read_bounded(&file, previous.size).context("drawing changed on disk")?;
@@ -758,9 +766,14 @@ impl Store {
             if text.contains("href=") { self.links_to_ids(&self.doc_dir(id), &mut doc); }
             return Ok(doc);
         }
+        anyhow::ensure!(!crate::markdown::is_obsidian_drawing(text) && !self.index.get(id).and_then(|meta| meta.path.as_deref())
+            .is_some_and(|path| crate::markdown::is_excalidraw_path(Path::new(path))), "请在文档中嵌入 Excalidraw 画板");
         let base = self.markdown_base(id);
         let mut doc = crate::markdown::parse_file(text, &self.markdown_title(id), base.as_deref());
         if !self.index.get(id).is_some_and(Meta::local) {
+            if text.contains("![[") || text.contains("!\\[\\[") {
+                crate::markdown::wiki_embeds(&mut doc.blocks, &mut |name, width| self.imported_drawing_embed(name, width));
+            }
             let mut paths = HashMap::new();
             for src in doc.asset_sources() {
                 if let Ok(rel) = Path::new(&src).strip_prefix(&self.root)
@@ -774,6 +787,23 @@ impl Store {
         // page shows them and an export writes them like any other picture.
         crate::data_images::absorb(&mut doc.blocks, &self.root);
         Ok(doc)
+    }
+
+    /// Recover a wiki embed from an earlier import that copied the scene as a Markdown note.
+    fn imported_drawing_embed(&self, name: &str, width: Option<f32>) -> Option<crate::model::BlockKind> {
+        let (folder, file) = name.rsplit_once('/').map_or((None, name), |(dir, file)| (Some(dir), file));
+        let title = file.strip_suffix(".md").unwrap_or(file);
+        let mut sources = self.index.iter().filter(|(id, meta)| {
+            meta.markdown && !meta.local() && meta.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(title)
+                || n.strip_suffix(".excalidraw").is_some_and(|n| n.eq_ignore_ascii_case(title)))
+                && folder.is_none_or(|dir| meta.parent.as_ref().and_then(|p| self.index.get(p)).and_then(|m| m.name.as_deref())
+                    .is_some_and(|parent| dir.rsplit('/').next().is_some_and(|part| parent.eq_ignore_ascii_case(part))))
+                && self.parsed.get(*id).map_or_else(|| crate::markdown::is_drawing_file(&self.path(id)), |(_, _, p)| p.drawing)
+        });
+        let (_, source) = sources.next()?;
+        if sources.next().is_some() { return None }
+        let width = width.map_or(960, |w| (w.clamp(16., 640.) * 2.) as u32);
+        Some(crate::model::BlockKind::Drawing(crate::model::Drawing { source: source.rel.clone(), preview: String::new(), width, height: width * 9 / 16 }))
     }
 
     /// `doc` as `id`'s file contents; a Markdown file keeps the front matter it has on disk.
@@ -928,7 +958,7 @@ impl Store {
             let Some(d) = docs.remove(&self.path(&id)) else { continue };
             let reminders = d.reminders.into_iter().map(|(expire, notify, should_notify, whole_day)| crate::model::InlineReminder { expire, notify, should_notify, whole_day }).collect();
             let links = d.links.into_iter().map(|(target, block, line)| crate::model::DocLink { target, block, line }).collect();
-            self.parsed.insert(id, (d.modified, d.len, Parsed { title: d.title, icon: d.icon, body: d.body.into(), reminders, links }));
+            self.parsed.insert(id, (d.modified, d.len, Parsed { title: d.title, icon: d.icon, body: d.body.into(), reminders, links, drawing: d.drawing }));
         }
         self.parsed_disk.stamps = self.parsed.iter().map(|(id, (time, len, _))| (id.clone(), (*time, *len))).collect();
     }
@@ -936,7 +966,7 @@ impl Store {
     fn cached_doc(time: std::time::SystemTime, len: u64, p: &Parsed) -> CachedDoc {
         CachedDoc { modified: time, len, title: p.title.clone(), icon: p.icon.clone(), body: p.body.to_string(),
             reminders: p.reminders.iter().map(|r| (r.expire, r.notify, r.should_notify, r.whole_day)).collect(),
-            links: p.links.iter().map(|l| (l.target.clone(), l.block, l.line.clone())).collect() }
+            links: p.links.iter().map(|l| (l.target.clone(), l.block, l.line.clone())).collect(), drawing: p.drawing }
     }
 
     fn save_parsed(&mut self) -> Result<()> {
@@ -1171,11 +1201,13 @@ impl Store {
     /// it already has when it was opened before. A file inside the library
     /// is the library's document.
     pub fn open_local(&mut self, path: &std::path::Path) -> Result<String> {
+        anyhow::ensure!(!crate::markdown::is_drawing_file(path), "请在文档中嵌入 Excalidraw 画板");
         let path = path.canonicalize()?;
         // Windows canonical paths are `\\?\C:\…`: keep the ordinary form, which
         // the Explorer and the title show.
         let path = match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")).filter(|p| !p.starts_with("UNC\\")) { Some(p) => PathBuf::from(p), None => path };
         anyhow::ensure!(path.is_file(), "文件不存在");
+        anyhow::ensure!(!crate::markdown::is_drawing_file(&path), "请在文档中嵌入 Excalidraw 画板");
         let _lock = self.begin_write()?;
         if let Some(rel) = self.root.canonicalize().ok().and_then(|r| path.strip_prefix(r).ok().map(|p| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")))
             && let Some((id, _)) = self.index.iter().find(|(_, m)| !m.local() && m.rel == rel) {

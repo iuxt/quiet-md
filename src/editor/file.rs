@@ -67,6 +67,7 @@ pub fn kind_of(name: &str) -> Kind {
 /// What 预览视图 can show: a first page / frame, or the audio player for
 /// the formats AVFoundation plays.
 fn preview_of(name: &str) -> Option<Kind> {
+    if crate::markdown::is_excalidraw_path(Path::new(name)) { return None; }
     let k = kind_of(name);
     let ext = ext_of(name);
     match k {
@@ -632,6 +633,7 @@ impl Editor {
 
     pub(super) fn open_file(&mut self, p: Option<&Path>, cx: &mut Context<Self>) {
         match p.filter(|p| p.is_file()) {
+            Some(p) if crate::markdown::is_drawing_file(p) => self.toast(crate::settings::tr("请在文档中嵌入 Excalidraw 画板", "Embed the Excalidraw drawing in a document"), cx),
             Some(p) => quick_look(p),
             None => self.toast(crate::settings::text("文件不存在"), cx),
         }
@@ -927,13 +929,28 @@ impl Editor {
     /// Copies `paths` into the library off the main thread, then inserts
     /// them at `target` (or the caret).
     pub(super) fn import_files(&mut self, paths: Vec<PathBuf>, target: Option<(BlockId, DropPlace)>, window: &mut Window, cx: &mut Context<Self>) {
-        let task = cx.background_executor().spawn(async move { paths.iter().map(|p| file_block_from_path(p)).collect::<Vec<_>>() });
+        let drawing_allowed = !self.markdown && !self.read_only;
+        let root = Store::root_dir();
+        let task = cx.background_executor().spawn(async move {
+            let mut needs_docxml = false;
+            let blocks = paths.iter().map(|p| {
+                if !crate::markdown::is_drawing_file(p) { return file_block_from_path(p); }
+                if !drawing_allowed { needs_docxml = true; return None; }
+                let (source, w, h) = super::drawing_scene::prepare_import(p).ok()?;
+                let drawing = Store::save_drawing(&root, &source, w, h).ok()?;
+                Some(Block::new(BlockKind::Drawing(drawing), RichText::default()))
+            }).collect::<Vec<_>>();
+            (blocks, needs_docxml)
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let blocks = task.await;
+            let (blocks, needs_docxml) = task.await;
             let _ = this.update_in(cx, |e, window, cx| {
+                if e.read_only { return; }
                 let failed = blocks.iter().any(Option::is_none);
                 let blocks: Vec<Block> = blocks.into_iter().flatten().collect();
-                if failed {
+                if needs_docxml {
+                    e.toast(crate::settings::tr("请将 Excalidraw 文件拖入 DocxXML 文档或在画板中导入", "Drop the Excalidraw file into a DocxXML note or import it in the drawing editor"), cx);
+                } else if failed {
                     e.toast(crate::settings::text("文件读取失败"), cx);
                 }
                 let Some(last) = blocks.last().map(|b| b.id) else { return };

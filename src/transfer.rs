@@ -57,6 +57,7 @@ pub(crate) fn scan_folder(dir: &Path, depth: usize) -> Option<Scanned> {
             if matches!(n.as_str(), "node_modules" | "target") { continue; }
             if let Some(sub) = scan_folder(&p, depth + 1).filter(|s| s.files > 0) { t.files += sub.files; t.dirs.push(sub); }
         } else if crate::local_files::is_markdown_path(&p) || p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml")) {
+            if crate::markdown::is_drawing_file(&p) { continue; }
             t.docs.push(p);
             t.files += 1;
         }
@@ -71,9 +72,27 @@ pub(crate) fn import_markdown(store: &mut crate::store::Store, path: &Path, root
     let bytes = crate::store::read_bounded(path, IMPORT_FILE_LIMIT)?;
     let text = String::from_utf8_lossy(&bytes);
     let text = text.trim_start_matches('\u{feff}');
+    anyhow::ensure!(!crate::markdown::is_excalidraw_path(path) && !crate::markdown::is_obsidian_drawing(text), "请在文档中嵌入 Excalidraw 画板");
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().trim().to_string();
     let mut doc = crate::markdown::parse_file(text, &stem, path.parent());
-    if let Some(dir) = path.parent() { crate::markdown::wiki_images(&mut doc.blocks, dir, root); }
+    let mut drawings = std::collections::HashMap::new();
+    let mut import = |path: &Path| drawings.entry(path.to_path_buf()).or_insert_with(|| {
+        let (source, w, h) = crate::editor::drawing_scene::prepare_import(path).ok()?;
+        store.save_imported_drawing(&source, w, h).ok()
+    }).clone();
+    fn localize(blocks: &mut [Block], import: &mut impl FnMut(&Path) -> Option<crate::model::Drawing>) {
+        for block in blocks {
+            localize(&mut block.children, import);
+            if let BlockKind::Table(table) = &mut block.kind {
+                for cell in table.rows.iter_mut().flatten() { localize(&mut cell.blocks, import); }
+            }
+            if let BlockKind::Drawing(drawing) = &mut block.kind && let Some(saved) = import(Path::new(&drawing.source)) {
+                *drawing = saved;
+            }
+        }
+    }
+    localize(&mut doc.blocks, &mut import);
+    if let Some(dir) = path.parent() { crate::markdown::wiki_assets(&mut doc.blocks, dir, root, import); }
     crate::editor::image::localize_pasted_images(&mut doc.blocks);
     if doc.blocks.is_empty() { doc.blocks.push(Block::text("")); }
     store.create_markdown_in(&doc, crate::markdown::front_matter(text).0, parent)
@@ -756,6 +775,46 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{BlockKind, markdown_document, percent_decode};
+
+    #[test]
+    fn drawing_sources_only_import_as_document_embeds() {
+        use crate::store::Store;
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        let drawings = vault.join("Excalidraw");
+        std::fs::create_dir_all(&drawings).unwrap();
+        let scene = r#"{"type":"excalidraw","version":2,"elements":[]}"#;
+        let obsidian = format!("---\nexcalidraw-plugin: parsed\n---\n%%\n## Drawing\n```json\n{scene}\n```\n%%\n");
+        let drawing = drawings.join("Sketch.md");
+        std::fs::write(&drawing, &obsidian).unwrap();
+        std::fs::write(drawings.join("Export.excalidraw"), scene).unwrap();
+        std::fs::write(vault.join("Note.md"), "Intro\n\n![[Excalidraw/Sketch]]\n\n![Other](Excalidraw/Export.excalidraw)\n").unwrap();
+        let root = tmp.path().join("library");
+        let mut store = Store::open_at(root.clone()).unwrap();
+        assert!(store.open_local(&drawing).is_err());
+        assert!(store.open_local(&drawings.join("Export.excalidraw")).is_err());
+        let tree = super::scan_folder(&vault, 0).unwrap();
+        assert_eq!(tree.files, 1);
+        let mut failed = 0;
+        store.begin_batch().unwrap();
+        super::import_tree(&mut store, &tree, None, &mut failed).unwrap();
+        store.end_batch().unwrap();
+        assert_eq!(failed, 0);
+        let entries = store.list();
+        assert_eq!(entries.len(), 2);
+        let note = entries.iter().find(|entry| entry.title == "Note").unwrap();
+        let doc = store.load(&note.id).unwrap();
+        let embedded: Vec<_> = doc.blocks.iter().filter_map(|block| {
+            let BlockKind::Drawing(drawing) = &block.kind else { return None };
+            Some(drawing)
+        }).collect();
+        assert_eq!(embedded.len(), 2);
+        for drawing in embedded {
+            assert!(std::path::Path::new(&drawing.source).starts_with(root.join("Drawings")));
+            assert!(!crate::editor::drawing_scene::preview_png(&root, drawing).unwrap().is_empty());
+        }
+        assert_eq!(std::fs::read_to_string(&drawing).unwrap(), obsidian);
+    }
 
     #[test]
     fn drawing_exports_render_from_source_and_write_png_only_as_markdown_output() {

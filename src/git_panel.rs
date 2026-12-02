@@ -104,7 +104,7 @@ impl Workspace {
     pub(crate) fn open_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.init_git_panel(cx);
         self.show_view(View::Git, cx);
-        self.git_action(Action::Refresh, window, cx);
+        self.git_action(Action::Refresh { report_error: false }, window, cx);
     }
 
     pub(crate) fn select_git_change(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -142,8 +142,7 @@ impl Workspace {
         let busy = self.store.file_task_busy() || self.tree_writes_pending();
         let has_changes = status.is_some_and(|s| !s.changes.is_empty());
         let can_commit = has_changes && !busy;
-        let has_remote = status.is_some_and(|s| !s.remote.is_empty());
-        let can_commit_and_push = !busy && status.is_some_and(|s| has_changes || s.head.is_some());
+        let (ahead, behind) = status.map_or((0, 0), |s| (s.ahead, s.behind));
         let mut files = div().id("git-files").flex_1().min_h_0().overflow_y_scroll().p(px(8.));
         if let Some(status) = status {
             for (i, change) in status.visible_changes().enumerate() {
@@ -215,12 +214,12 @@ impl Workspace {
                     .child(tool("git-panel-unstage-all", Tool::Unstage, tr("全部取消暂存", "Unstage all"), staged > 0 && !busy)
                         .when(staged > 0 && !busy, |d| d.on_click(cx.listener(|w, _, window, cx| w.git_action(Action::UnstageAll, window, cx))))))
                 .child(tool_group()
-                    .child(tool("git-panel-push", Tool::Push, tr("推送", "Push"), !busy)
+                    .child(sync_tool("git-panel-push", Tool::Push, tr("推送", "Push"), !busy, ahead)
                         .when(!busy, |d| d.on_click(cx.listener(|w, _, window, cx| w.git_action(Action::Push, window, cx)))))
-                    .child(tool("git-panel-pull", Tool::Pull, tr("拉取", "Pull"), !busy)
+                    .child(sync_tool("git-panel-pull", Tool::Pull, tr("拉取", "Pull"), !busy, behind)
                         .when(!busy, |d| d.on_click(cx.listener(|w, _, window, cx| w.git_action(Action::Pull, window, cx)))))
                     .child(tool("git-panel-refresh", Tool::Refresh, tr("刷新状态", "Refresh status"), !busy)
-                        .when(!busy, |d| d.on_click(cx.listener(|w, _, window, cx| w.git_action(Action::Refresh, window, cx))))))
+                        .when(!busy, |d| d.on_click(cx.listener(|w, _, window, cx| w.git_action(Action::Refresh { report_error: true }, window, cx))))))
                 .child(div().id("git-change-count").flex_none().ml(auto()).pl(px(4.)).whitespace_nowrap().text_size(px(11.)).text_color(Theme::text_caption())
                     .child(count.to_string()).tip(tr("变更文件", "Changed files"), None)))
             .child(files)
@@ -229,10 +228,7 @@ impl Workspace {
                 .child(div().px(px(9.)).py(px(7.)).border_1().border_color(Theme::line_border()).rounded(px(6.)).child(p.message.clone()))
                 .child(ui::primary_button("git-panel-commit", if staged > 0 { tr("提交已暂存变更", "Commit staged changes") } else { tr("提交本地变更", "Commit local changes") })
                     .when(!can_commit, |d| d.opacity(0.45))
-                    .when(can_commit, |d| d.on_click(cx.listener(|w, _, window, cx| w.git_action(Action::Commit, window, cx)))))
-                .when(has_remote, |d| d.child(ui::secondary_button("git-panel-commit-and-push", tr("提交并推送", "Commit and push"))
-                    .when(!can_commit_and_push, |d| d.opacity(0.45))
-                    .when(can_commit_and_push, |d| d.on_click(cx.listener(|w, _, window, cx| w.git_action(Action::CommitAndPush, window, cx)))))));
+                    .when(can_commit, |d| d.on_click(cx.listener(|w, _, window, cx| w.git_action(Action::Commit, window, cx))))));
         let mut diff = div().flex_1().min_w_0().h_full().flex().flex_col();
         if let Some(preview) = &p.preview {
             let rows = if p.source { preview.source.as_ref().unwrap_or(&preview.text) } else { preview.formatted.as_ref().unwrap_or(&preview.text) };
@@ -283,6 +279,11 @@ fn tool_group() -> Div {
 
 #[derive(Clone, Copy)]
 enum Tool { Commit, Stage, Unstage, Push, Pull, Refresh, Open, Discard }
+
+fn sync_tool(id: &'static str, kind: Tool, label: &'static str, enabled: bool, count: usize) -> Stateful<Div> {
+    tool(id, kind, label, enabled).when(count > 0, |d| d.w_auto().px(px(4.)).gap(px(2.))
+        .child(div().whitespace_nowrap().text_size(px(11.)).text_color(Theme::text_caption()).child(count.to_string())))
+}
 
 fn tool(id: impl Into<ElementId>, tool: Tool, label: &'static str, enabled: bool) -> Stateful<Div> {
     let (fg, bg, hover, pressed) = match tool {
