@@ -19,6 +19,9 @@ SPEC.loader.exec_module(release)
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
+        state = patch.object(release, "release_state", return_value=None)
+        state.start()
+        self.addCleanup(state.stop)
         self.temp = tempfile.TemporaryDirectory(prefix="quiet release 中文 ")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -135,6 +138,79 @@ class ReleaseTests(unittest.TestCase):
                     release.publish(output, [asset], self.version)
             self.assertTrue(any(c[:3] == ("gh", "release", "create") and "--draft" in c for c in commands))
             self.assertFalse(any(c[:3] == ("gh", "release", "edit") for c in commands))
+
+    def test_resume_uploads_only_missing_assets_and_repairs_empty_upload_placeholder(self):
+        output = self.root / "resume"
+        assets = release.prepare(release.inventory(self.packages, self.version), output)
+        tag = f"v{self.version}"
+        uploaded = {assets[0].name: assets[0].read_bytes()}
+        starter = {"name": assets[1].name, "state": "starter", "size": 0, "id": 12}
+        commands = []
+
+        def state(_):
+            metadata = [{"name": name, "state": "uploaded"} for name in uploaded]
+            if starter:
+                metadata.append(dict(starter))
+            return {"tagName": tag, "isDraft": True, "isPrerelease": False, "assets": metadata}
+
+        def run(*args, capture=False):
+            commands.append(args)
+            if args == ("git", "rev-parse", "HEAD"):
+                return "release-commit"
+            if args[:3] == ("gh", "release", "download"):
+                destination = Path(args[args.index("--dir") + 1])
+                for name, data in uploaded.items():
+                    (destination / name).write_bytes(data)
+            if args[:3] == ("gh", "release", "upload"):
+                self.assertEqual(list(args[6:]), assets[1:])
+                self.assertFalse(starter)
+                uploaded.update({asset.name: asset.read_bytes() for asset in args[6:]})
+            if args[:4] == ("gh", "api", "--method", "DELETE"):
+                self.assertTrue(args[4].endswith("/12"))
+                starter.clear()
+
+        with patch.object(release, "run", side_effect=run), patch.object(release.shutil, "which", return_value="gh"), \
+                patch.object(release, "remote_tag_commit", return_value="release-commit"), patch.object(release, "release_state", side_effect=state):
+            release.publish(output, assets, self.version, draft=True, create_tag=True)
+        self.assertEqual(set(uploaded), {asset.name for asset in assets})
+        self.assertFalse(any(c[:3] == ("gh", "release", "create") for c in commands))
+        self.assertFalse(any(c[:3] == ("gh", "release", "edit") for c in commands))
+
+    def test_complete_draft_is_promoted_with_its_original_packages(self):
+        original = self.root / "original"
+        old_assets = release.prepare(release.inventory(self.packages, self.version), original)
+        self.packages[0].write_bytes(b"different rebuild")
+        output = self.root / "rebuilt"
+        assets = release.prepare(release.inventory(self.packages, self.version), output)
+        tag = f"v{self.version}"
+        state = {"tagName": tag, "isDraft": True, "isPrerelease": False,
+                 "assets": [{"name": asset.name, "state": "uploaded"} for asset in old_assets]}
+        commands = []
+
+        def run(*args, capture=False):
+            commands.append(args)
+            if args == ("git", "rev-parse", "HEAD"):
+                return "release-commit"
+            if args[:3] == ("gh", "release", "download"):
+                shutil.copytree(original, Path(args[args.index("--dir") + 1]), dirs_exist_ok=True)
+            if args[:3] == ("gh", "release", "view"):
+                return json.dumps({**state, "isDraft": False})
+
+        def download(_url, path, _limit):
+            shutil.copyfile(original / path.name, path)
+
+        with patch.object(release, "run", side_effect=run), patch.object(release.shutil, "which", return_value="gh"), \
+                patch.object(release, "remote_tag_commit", return_value="release-commit"), patch.object(release, "release_state", return_value=state), \
+                patch.object(release, "https_download", side_effect=download):
+            release.publish(output, assets, self.version, create_tag=True)
+            release.verify_downloads(original, output)
+            self.assertFalse(any(c[:3] == ("gh", "release", "upload") for c in commands))
+            self.assertTrue(any(c[:3] == ("gh", "release", "edit") for c in commands))
+            commands.clear()
+            state["isDraft"] = False
+            with self.assertRaisesRegex(ValueError, "must be a stable draft"):
+                release.publish(output, assets, self.version, create_tag=True)
+            self.assertFalse(any(c[0] == "gh" for c in commands))
 
 
     def test_unsigned_cli_prepares_only_packages_and_checksums(self):

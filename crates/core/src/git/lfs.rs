@@ -58,6 +58,25 @@ impl Lfs {
         Ok(bytes)
     }
 
+    pub(super) fn copy_to(&self, pointer: &Pointer, out: &mut impl std::io::Write) -> Result<()> {
+        use std::io::Read;
+        let file = std::fs::File::open(self.path(pointer))?;
+        let mut file = file.take(pointer.size + 1);
+        let mut digest = Sha256::new();
+        let mut size = 0;
+        let mut buf = [0; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 { break }
+            size += n as u64;
+            ensure!(size <= pointer.size, "LFS 文件大小或 SHA-256 校验失败");
+            digest.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+        }
+        ensure!(size == pointer.size && format!("{:x}", digest.finalize()) == pointer.oid, "LFS 文件大小或 SHA-256 校验失败");
+        Ok(())
+    }
+
     pub fn transfer(&self, config: &Config, git_config: &git2::Config, pointers: &[Pointer], upload: bool, auth: &Auth) -> Result<()> {
         if pointers.is_empty() { return Ok(()) }
         if let Some(path) = super::local_remote(&config.remote) {
@@ -65,7 +84,7 @@ impl Lfs {
             let other = Self::new(repo.path());
             for p in pointers {
                 if upload { other.store(&self.read(p)?)?; }
-                else if self.read(p).is_err() { self.store(&other.read(p)?)?; }
+                else if self.copy_to(p, &mut std::io::sink()).is_err() { self.store(&other.read(p)?)?; }
             }
             return Ok(());
         }
@@ -106,7 +125,7 @@ impl Lfs {
                             request.send_json(pointer).context("LFS 上传确认失败")?;
                         }
                     }
-                } else if self.read(pointer).is_err() {
+                } else if self.copy_to(pointer, &mut std::io::sink()).is_err() {
                     let action = object.actions.get("download").context("LFS 服务器未提供下载地址")?;
                     let agent = transport::http_agent(config, git_config, &action.href)?;
                     let mut request = agent.get(&action.href);

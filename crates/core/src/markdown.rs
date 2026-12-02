@@ -708,16 +708,21 @@ struct Md {
     math: bool,
 }
 
+fn write_soft_breaks(out: &mut String, text: &str) {
+    for part in text.split_inclusive('\n') {
+        if let Some(line) = part.strip_suffix('\n') {
+            out.push_str(line);
+            out.push_str("<br>");
+        } else { out.push_str(part); }
+    }
+}
+
 fn inline(t: &RichText, files: &mut impl FnMut(&FileBlock) -> Option<String>) -> String {
     // Merge runs that only differ in marks Markdown can't express (colors).
     let mut runs: Vec<(Md, String)> = vec![];
-    let mut display_math = false;
     for (r, m) in t.spans() {
         let s = match m.inline.as_ref().and_then(Inline::equation) {
-            Some(src) if src.contains('\n') => {
-                display_math = true;
-                t.text[r].chars().map(|_| format!("$$\n{src}\n$$")).collect()
-            }
+            Some(src) if src.contains('\n') => t.text[r].chars().map(|_| format!("$$\n{src}\n$$")).collect(),
             Some(src) => t.text[r].chars().map(|_| format!("${src}$")).collect(),
             None => match &m.inline {
                 Some(Inline { kind: InlineKind::File(f), .. }) => t.text[r].chars().map(|_| f.name.clone()).collect(),
@@ -762,13 +767,16 @@ fn inline(t: &RichText, files: &mut impl FnMut(&FileBlock) -> Option<String>) ->
             continue;
         }
         if body.is_empty() {
-            out.push_str(&s);
+            write_soft_breaks(&mut out, &s);
             continue;
         }
         let mut x = if m.code {
-            let tick = ticks(body, 1);
-            let pad = if body.starts_with('`') || body.ends_with('`') { " " } else { "" };
-            format!("{tick}{pad}{body}{pad}{tick}")
+            body.split('\n').map(|line| {
+                if line.is_empty() { return String::new(); }
+                let tick = ticks(line, 1);
+                let pad = if line.starts_with('`') || line.ends_with('`') || line.starts_with(' ') || line.ends_with(' ') { " " } else { "" };
+                format!("{tick}{pad}{line}{pad}{tick}")
+            }).collect::<Vec<_>>().join("\n")
         } else {
             escape(body)
         };
@@ -787,14 +795,11 @@ fn inline(t: &RichText, files: &mut impl FnMut(&FileBlock) -> Option<String>) ->
         if let Some(url) = &m.link {
             x = format!("[{x}]({})", url.replace(' ', "%20").replace(')', "%29"));
         }
-        out.push_str(lead);
-        out.push_str(&x);
-        out.push_str(trail);
+        write_soft_breaks(&mut out, lead);
+        write_soft_breaks(&mut out, &x);
+        write_soft_breaks(&mut out, trail);
     }
-    if display_math {
-        return out.replace("$$<br>", "$$\n").replace("<br>$$", "\n$$");
-    }
-    out.replace('\n', "<br>")
+    out
 }
 
 #[cfg(test)]
@@ -888,6 +893,24 @@ mod tests {
         let out = write_file(&doc, front_matter(src).0, Some(base));
         assert_eq!(out, src);
         assert_eq!(write_file(&parse_file(&out, "page", Some(base)), front_matter(&out).0, Some(base)), out);
+    }
+
+    #[test]
+    fn soft_breaks_round_trip_without_interpreting_literal_tags_or_code() {
+        let mut code = RichText::default();
+        code.push("code<br>sample\nsecond", Marks { code: true, ..Default::default() });
+        let doc = Document { blocks: vec![
+            Block::text("before\nafter\n\nlast literal <br>"),
+            Block::new(BlockKind::Text, code),
+        ], ..Default::default() };
+        let contents = write_file(&doc, "", None);
+        let reopened = parse_file(&contents, "", None);
+        assert_eq!(reopened.blocks.len(), doc.blocks.len(), "{contents}");
+        for (original, reopened) in doc.blocks.iter().zip(&reopened.blocks) {
+            assert_eq!(original.text.text, reopened.text.text, "{contents}");
+        }
+        assert!(reopened.blocks[1].text.marks_at(2).code);
+        assert_eq!(parse_file("existing<br>break\n", "", None).blocks[0].text.text, "existing\nbreak");
     }
 
     #[test]

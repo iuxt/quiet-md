@@ -132,6 +132,64 @@ def remote_tag_commit(tag):
     return refs.get(ref + "^{}", refs.get(ref))
 
 
+def release_state(tag):
+    args = ["gh", "release", "view", tag, "--repo", REPO, "--json", "tagName,isDraft,isPrerelease,assets"]
+    result = subprocess.run(args, cwd=ROOT, text=True, capture_output=True)
+    if result.returncode == 0:
+        return json.loads(result.stdout)
+    if result.stderr.strip() == "release not found":
+        return None
+    raise ValueError(f"Could not read release {tag}: {result.stderr.strip()}")
+
+
+def require_draft(state, tag):
+    if state is None or state.get("tagName") != tag or state.get("isDraft") is not True or state.get("isPrerelease") is not False:
+        raise ValueError(f"Release {tag} must be a stable draft to resume")
+
+
+def resume_assets(state, tag, output, assets, release):
+    expected = {path.name: path for path in assets}
+    existing = {}
+    interrupted = []
+    for item in state["assets"]:
+        name = item["name"]
+        if name not in expected or name in existing:
+            raise ValueError(f"Unexpected or duplicate draft asset: {name}")
+        existing[name] = item
+        if item.get("state") == "starter" and item.get("size") == 0 and isinstance(item.get("id"), int):
+            interrupted.append(item)
+        elif item.get("state") != "uploaded":
+            raise ValueError(f"Unexpected state for draft asset: {name}")
+
+    uploaded = set(existing) - {item["name"] for item in interrupted}
+    if uploaded:
+        with tempfile.TemporaryDirectory(prefix="quiet-draft-check-") as temp:
+            downloaded = Path(temp)
+            patterns = [item for name in sorted(uploaded) for item in ("--pattern", name)]
+            run("gh", "release", "download", tag, "--repo", REPO, "--dir", downloaded, *patterns)
+            if uploaded == expected.keys():
+                # A complete draft can be promoted from a new workflow run. The
+                # old package bytes remain authoritative even if a rebuild differs.
+                packages = [downloaded / pattern.format(version=release) for pattern in PLATFORMS.values()]
+                inventory(packages, release)
+                for name in sorted(uploaded):
+                    shutil.copyfile(downloaded / name, output / name)
+            else:
+                for name in sorted(uploaded):
+                    if digest(downloaded / name) != digest(expected[name]):
+                        raise ValueError(f"Draft asset differs from this build: {name}. Retry with the original packages.")
+
+    if interrupted:
+        current = release_state(tag)
+        require_draft(current, tag)
+        if current["assets"] != state["assets"]:
+            raise ValueError("Draft assets changed while checking the previous upload")
+        for item in interrupted:
+            # GitHub can leave an empty placeholder if the upload fails.
+            run("gh", "api", "--method", "DELETE", f"repos/{REPO}/releases/assets/{item['id']}", "--silent")
+    return [asset for asset in assets if asset.name not in uploaded]
+
+
 def publish(output, assets, release, notes=None, draft=False, create_tag=False):
     if shutil.which("gh") is None:
         raise ValueError("Install and authenticate gh before publishing")
@@ -141,27 +199,39 @@ def publish(output, assets, release, notes=None, draft=False, create_tag=False):
     commit = run("git", "rev-parse", "HEAD", capture=True)
     if not create_tag and run("git", "rev-list", "-n", "1", f"refs/tags/{tag}", capture=True) != commit:
         raise ValueError("The release tag must already exist and point at HEAD")
+    state = release_state(tag)
+    if state is not None:
+        require_draft(state, tag)
     run(sys.executable, ROOT / "scripts/check.py")
-    # Do not update/overwrite an existing release or its assets.
     notes_args = ["--notes", INSTALL_NOTICE + ("\n" + notes.read_text() if notes is not None else ""),
                   *([] if notes is not None else ["--generate-notes"])]
     flags = ["--prerelease=false", "--latest=false"]
     tagged_commit = remote_tag_commit(tag)
-    if tagged_commit is None and create_tag:
+    if tagged_commit is None and create_tag and state is None:
         run("gh", "api", "--method", "POST", f"repos/{REPO}/git/refs", "--silent",
             "--raw-field", f"ref=refs/tags/{tag}", "--raw-field", f"sha={commit}")
     elif tagged_commit != commit:
         raise ValueError("The remote release tag must also point at HEAD")
-    run("gh", "release", "create", tag, "--repo", REPO, "--verify-tag", "--draft", "--title", tag, *flags, *notes_args)
-    run("gh", "release", "upload", tag, "--repo", REPO, *assets)
-    with tempfile.TemporaryDirectory(prefix="quiet-release-check-") as temp:
-        downloaded = Path(temp)
-        run("gh", "release", "download", tag, "--repo", REPO, "--dir", downloaded)
-        verify_downloads(output, downloaded)
+    if state is None:
+        run("gh", "release", "create", tag, "--repo", REPO, "--verify-tag", "--draft", "--title", tag, *flags, *notes_args)
+        missing = assets
+    else:
+        missing = resume_assets(state, tag, output, assets, release)
+        require_draft(release_state(tag), tag)
+    if missing:
+        run("gh", "release", "upload", tag, "--repo", REPO, *missing)
+        with tempfile.TemporaryDirectory(prefix="quiet-release-check-") as temp:
+            downloaded = Path(temp)
+            run("gh", "release", "download", tag, "--repo", REPO, "--dir", downloaded)
+            verify_downloads(output, downloaded)
     if draft:
         print(f"Verified draft: {BASE}/tag/{tag}")
         return
     # Everything is present and verified before the release becomes public.
+    if state is not None:
+        require_draft(release_state(tag), tag)
+        if remote_tag_commit(tag) != commit:
+            raise ValueError("The remote release tag must also point at HEAD")
     flags = ["--prerelease=false", "--latest=true"]
     run("gh", "release", "edit", tag, "--repo", REPO, "--draft=false", *flags)
     state = json.loads(run("gh", "release", "view", tag, "--repo", REPO, "--json", "tagName,isDraft,isPrerelease", capture=True))

@@ -13,7 +13,9 @@ Quiet.md 的所有平台都从 [GitHub Releases](https://github.com/iuxt/quiet-m
 3. `main` 收到包含 `VERSION` 变动的推送后，`.github/workflows/release.yml` 校验版本文件，并构建和检查该次推送对应提交的四个安装包。
 4. 打包成功后，发布任务为实际构建的提交创建 `v<版本号>` tag，校验安装包，再发布为正式 Release（`prerelease=false`）并标记为 Latest。已有 tag 只有指向同一提交时才会复用。
 
-推送 tag、推送其他分支或向 `main` 推送未改动 `VERSION` 的提交，均不触发 Release 构建。CI 工作流保留手动验证入口。手动运行 Release 时选择 `main`，默认创建 tag 和验证过的草稿，勾选 `publish` 才公开。失败且尚未创建 Release 的任务可以重跑，已有同版本 Release 不覆盖。
+推送 tag、推送其他分支或向 `main` 推送未改动 `VERSION` 的提交，均不触发 Release 构建。CI 工作流保留手动验证入口。手动运行 Release 时选择 `main`，默认创建 tag 和验证过的草稿，勾选 `publish` 才公开。
+
+发布任务中断后，可重跑失败的任务并复用原构建产物。同一 tag 和提交的草稿会校验已有资产，只补传缺失资产。已有完整草稿时，重新勾选 `publish` 运行会校验并公开草稿中的原安装包。已公开的 Release 和已有 tag 继续受保护。
 
 ## 安装包
 

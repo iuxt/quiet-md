@@ -107,9 +107,15 @@ impl LibraryRepo {
         }
         let tree = self.repo.find_tree(snapshot.write_tree_to(&self.repo)?)?;
         let changed = !parent.as_ref().is_some_and(|p| p.tree_id() == tree.id());
+        if changed {
+            let files = tree_files(&self.repo, &tree)?;
+            if staged {
+                validate_tree(&self.repo, &files)
+                    .context("暂存区中的文档库不完整，请同时暂存相关的 quiet.json 和正文")?;
+            }
+            self.validate_commit_assets(&files, before.as_ref())?;
+        }
         if staged && changed {
-            validate_tree(&self.repo, &tree_files(&self.repo, &tree)?)
-                .context("暂存区中的文档库不完整，请同时暂存相关的 quiet.json 和正文")?;
             if before.as_ref().is_none_or(|t| self.tree_manifest(t).is_err()) {
                 let attr = tree.get_path(Path::new(".gitattributes")).context("请同时暂存 Git LFS 规则")?;
                 let attr = self.repo.find_blob(attr.id())?;

@@ -836,6 +836,8 @@ pub struct Off {
     pub file: bool,
     /// A Markdown file edited as itself: an image keeps its alt text (as its caption).
     pub alt: bool,
+    /// Keep local Markdown destinations when checking a Git snapshot's resources.
+    pub local_links: bool,
 }
 
 fn indent_of(line: &str) -> usize {
@@ -1038,14 +1040,14 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
                     }
                 },
             };
-            out.push(Block::new(kind, md_inline(text.trim())).with_children(md_blocks(&sub, off, None)));
+            out.push(Block::new(kind, md_inline_with_links(text.trim(), off.local_links)).with_children(md_blocks(&sub, off, None)));
             last_list = true;
             i = j;
             continue;
         }
         last_list = false;
         if let Some((done, rest)) = todo_prefix(body).filter(|_| !off.todo) {
-            out.push(Block::new(BlockKind::Todo { done }, md_inline(rest.trim())));
+            out.push(Block::new(BlockKind::Todo { done }, md_inline_with_links(rest.trim(), off.local_links)));
             i += 1;
             continue;
         }
@@ -1054,7 +1056,7 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
         let hlen: usize = body.chars().take(hashes).map(char::len_utf8).sum();
         if (1..=9).contains(&hashes) && body[hlen..].starts_with([' ', '\t']) {
             let t = body[hlen..].trim().trim_end_matches(['#', '＃']).trim_end();
-            out.push(Block::new(BlockKind::Heading { level: hashes as u8, seq_auto: false }, md_inline(t)));
+            out.push(Block::new(BlockKind::Heading { level: hashes as u8, seq_auto: false }, md_inline_with_links(t, off.local_links)));
             i += 1;
             continue;
         }
@@ -1078,7 +1080,7 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
             }
             continue;
         }
-        if let Some((t, n)) = pipe_table(&lines[i..]) {
+        if let Some((t, n)) = pipe_table(&lines[i..], off.local_links) {
             out.push(t);
             i += n;
             continue;
@@ -1095,7 +1097,7 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
             continue;
         }
         // Leading spaces stay literal.
-        out.push(Block::new(BlockKind::Text, md_inline(&tabs(line.trim_end()))));
+        out.push(Block::new(BlockKind::Text, md_inline_with_links(&tabs(line.trim_end()), off.local_links)));
         i += 1;
     }
     out
@@ -1180,7 +1182,7 @@ fn table_cells(line: &str) -> Vec<String> {
 }
 
 /// GFM pipe table at the start of `lines`: (table, lines used).
-fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
+fn pipe_table(lines: &[&str], local_links: bool) -> Option<(Block, usize)> {
     let head = lines.first()?;
     let sep = lines.get(1)?;
     if !head.contains(['|', '\u{ff5c}']) {
@@ -1221,7 +1223,7 @@ fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
         .map(|r| {
             (0..ncols)
                 .map(|c| {
-                    let mut b = Block::new(BlockKind::Text, md_inline(r.get(c).map_or("", String::as_str)));
+                    let mut b = Block::new(BlockKind::Text, md_inline_with_links(r.get(c).map_or("", String::as_str), local_links));
                     b.align = aligns[c];
                     TableCell { blocks: vec![b], ..TableCell::empty() }
                 })
@@ -1292,7 +1294,9 @@ pub fn is_numeric_math(src: &str) -> bool {
 /// Inline Markdown: code spans, equations, links, bare URLs and the emphasis
 /// rules of the live shortcuts (`~x~` is underline). Paste turns escapes,
 /// images and `<…>` autolinks off.
-pub fn md_inline(s: &str) -> RichText {
+pub fn md_inline(s: &str) -> RichText { md_inline_with_links(s, false) }
+
+fn md_inline_with_links(s: &str, local_links: bool) -> RichText {
     let mut out = RichText::default();
     let mut plain = String::new();
     let flush = |plain: &mut String, out: &mut RichText| {
@@ -1311,6 +1315,11 @@ pub fn md_inline(s: &str) -> RichText {
         if c == '\\' && let Some(next) = rest[1..].chars().next().filter(char::is_ascii_punctuation) {
             plain.push(next);
             i += 1 + next.len_utf8();
+            continue;
+        }
+        if rest.starts_with("<br>") {
+            plain.push('\n');
+            i += "<br>".len();
             continue;
         }
         // Code span.
@@ -1360,9 +1369,9 @@ pub fn md_inline(s: &str) -> RichText {
         // Links `[text](url)`.
         if c == '[' {
             let open = 0;
-            if let Some((label, url, used)) = link_at(&rest[open..]) {
+            if let Some((label, url, used)) = link_at(&rest[open..], local_links) {
                 flush(&mut plain, &mut out);
-                let mut t = md_inline(label);
+                let mut t = md_inline_with_links(label, local_links);
                 if t.is_empty() {
                     t = RichText::plain(url);
                 }
@@ -1375,7 +1384,7 @@ pub fn md_inline(s: &str) -> RichText {
         }
         if c == '\u{3010}' && let Some((label, url, used)) = cjk_link_at(rest) {
             flush(&mut plain, &mut out);
-            let mut t = md_inline(label);
+            let mut t = md_inline_with_links(label, local_links);
             if t.is_empty() {
                 t = RichText::plain(url);
             }
@@ -1409,7 +1418,7 @@ pub fn md_inline(s: &str) -> RichText {
                 let inner = &rest[run.len()..run.len() + end];
                 if !inner.starts_with(char::is_whitespace) && !inner.ends_with(char::is_whitespace) {
                     flush(&mut plain, &mut out);
-                    let mut t = md_inline(inner);
+                    let mut t = md_inline_with_links(inner, local_links);
                     let len = t.len();
                     t.update_marks(0..len, |m| { m.bold |= n != 1; m.italic |= n != 2; });
                     out.append(&t);
@@ -1445,7 +1454,7 @@ pub fn md_inline(s: &str) -> RichText {
                 let after = rest[n + end + n..].chars().next();
                 if !inner.starts_with(char::is_whitespace) && !inner.ends_with(char::is_whitespace) && (!bounded || is_boundary(after)) {
                     flush(&mut plain, &mut out);
-                    let mut t = md_inline(inner);
+                    let mut t = md_inline_with_links(inner, local_links);
                     let len = t.len();
                     t.update_marks(0..len, set);
                     out.append(&t);
@@ -1497,7 +1506,7 @@ fn find_run(s: &str, delim: &str, ch: u8) -> Option<usize> {
 }
 
 /// `[label](url "title")` at the start of `s`: (label, url, bytes used).
-fn link_at(s: &str) -> Option<(&str, &str, usize)> {
+fn link_at(s: &str, local_links: bool) -> Option<(&str, &str, usize)> {
     let b = s.as_bytes();
     if b.first() != Some(&b'[') {
         return None;
@@ -1523,7 +1532,7 @@ fn link_at(s: &str) -> Option<(&str, &str, usize)> {
     let end = inner.find(')')?;
     let target = inner[..end].trim();
     let url = target.split_whitespace().next().unwrap_or("").trim_matches(['<', '>']);
-    if url.is_empty() || !(link_ok(url) || url.starts_with("www.")) {
+    if url.is_empty() || !(local_links || link_ok(url) || url.starts_with("www.")) {
         return None;
     }
     Some((&s[1..close], url, close + 1 + 1 + end + 1))

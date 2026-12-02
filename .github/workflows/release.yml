@@ -41,7 +41,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import importlib.util, os, subprocess, sys
+          import importlib.util, os, sys
           spec = importlib.util.spec_from_file_location('release', 'scripts/publish-github-release.py')
           release = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(release)
@@ -52,9 +52,9 @@ jobs:
           tagged_commit = release.remote_tag_commit(tag)
           if tagged_commit is not None and tagged_commit != head:
               raise SystemExit(f'Existing tag {tag} points at a different commit')
-          exists = subprocess.run(['gh', 'release', 'view', tag, '--repo', release.REPO], capture_output=True)
-          if exists.returncode == 0:
-              raise SystemExit('This release already exists; assets are never overwritten')
+          existing = release.release_state(tag)
+          if existing is not None:
+              release.require_draft(existing, tag)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write(f'commit={head}\nversion={version}\n')
           PY

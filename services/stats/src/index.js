@@ -31,16 +31,21 @@ export default {
 
 export async function collect(env, now = new Date()) {
   const yesterday = dayOf(new Date(now.getTime() - 86400e3));
-  // Cloudflare: missing days, oldest first, at most MAX_DAYS attempts per run
+  // Cloudflare: retry gaps, but let days with fewer failures go first.
+  // Each run makes at most MAX_DAYS attempts per source
   // (the analytics only reach 30 days back; a gap older than that is lost).
   const oldest = dayOf(new Date(now.getTime() - 30 * 86400e3));
   for (const [source, f] of [['cloudflare', cloudflare], ['site', site]]) {
-    const done = await env.DB.prepare('SELECT DISTINCT day FROM runs WHERE source = ? AND error IS NULL AND day >= ?').bind(source, oldest).all();
-    const good = new Set(done.results.map((r) => r.day));
-    let n = 0;
-    for (let day = oldest; day <= yesterday && n < Number(env.MAX_DAYS || 3); day = next(day)) {
-      if (good.has(day)) continue;
-      n++;
+    const attempts = await env.DB.prepare('SELECT day, MAX(error IS NULL) AS succeeded, COUNT(*) AS attempts FROM runs WHERE source = ? AND day >= ? GROUP BY day').bind(source, oldest).all();
+    const byDay = new Map(attempts.results.map((r) => [r.day, r]));
+    const pending = [];
+    for (let day = oldest; day <= yesterday; day = next(day)) {
+      const previous = byDay.get(day);
+      if (!previous?.succeeded) pending.push({ day, attempts: previous?.attempts ?? 0 });
+    }
+    pending.sort((a, b) => a.attempts - b.attempts || a.day.localeCompare(b.day));
+    const budget = Math.max(0, Number(env.MAX_DAYS || 3));
+    for (const day of pending.slice(0, budget).map(({ day }) => day).sort()) {
       await run(env, source, day, () => f(env, day));
     }
   }

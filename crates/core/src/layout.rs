@@ -21,8 +21,11 @@ pub fn relative(from: &str, to: &str) -> String {
 /// A link written in a file in folder `from`, relative to the library;
 /// `None` when it is not a relative path or leaves the library.
 pub fn resolve(from: &str, href: &str) -> Option<String> {
+    resolve_path(from, href.split(['#', '?']).next().unwrap_or(""))
+}
+
+pub(crate) fn resolve_path(from: &str, href: &str) -> Option<String> {
     if href.is_empty() || href.starts_with('/') || href.starts_with('\\') || href.contains("://") || href.starts_with('#') { return None; }
-    let href = href.split(['#', '?']).next().unwrap_or("");
     let mut parts: Vec<&str> = from.split('/').filter(|s| !s.is_empty()).collect();
     for p in href.split(['/', '\\']) {
         match p {

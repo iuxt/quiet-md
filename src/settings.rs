@@ -1516,6 +1516,7 @@ fn diagnostic_for(message: &str, english: bool) -> String {
         ("合并后的文档层级无效", "The merged document hierarchy is invalid."),
         ("同步期间本地文档库发生变化，请重试", "The local library changed during sync. Please try again."),
         ("同步应用失败，恢复备份位置：{}", "Could not apply the sync. Recovery backup: {}"),
+        ("文章引用的库内资源缺失，请同时暂存相关资源：{} → {}", "A library asset is missing. Stage it with the note: {} → {}"),
         ("无法载入文档库清单 {}", "Could not load the library manifest {}"),
         ("父文档不存在", "The parent document does not exist."),
         ("文档层级不能包含循环", "The document hierarchy contains a cycle."),

@@ -18,7 +18,14 @@ test('missing days are retried after later days succeed', async () => {
         bind(...values) { return statement(values); },
         async first() { return runs.filter((r) => r.source === args[0] && !r.error).map((r) => r.day).sort().at(-1) || null; },
         async all() {
-          return { results: sql.includes('SELECT DISTINCT day') ? runs.filter((r) => r.source === args[0] && !r.error && r.day >= args[1]) : [] };
+          const byDay = new Map();
+          if (sql.includes('GROUP BY day')) for (const r of runs.filter((r) => r.source === args[0] && r.day >= args[1])) {
+            const entry = byDay.get(r.day) ?? { day: r.day, attempts: 0, succeeded: 0 };
+            entry.attempts++;
+            if (!r.error) entry.succeeded = 1;
+            byDay.set(r.day, entry);
+          }
+          return { results: [...byDay.values()] };
         },
         async run() {
           if (sql.startsWith('INSERT INTO runs')) runs.push({ source: args[1], day: args[2], error: sql.includes('error)') ? args[3] : null });
@@ -29,14 +36,14 @@ test('missing days are retried after later days succeed', async () => {
     async batch() {},
   };
   const originalFetch = globalThis.fetch;
-  let failing = true;
+  const failing = new Set(['2026-11-01']);
   globalThis.fetch = async (url, options) => {
     if (!url.includes('graphql')) return { ok: true, json: async () => url.includes('/releases?') ? [] : {} };
     const { query, variables } = JSON.parse(options.body);
     const day = variables.from.slice(0, 10);
     const source = query.includes('clientRequestPath: "/"') ? 'site' : 'cloudflare';
     calls.push({ source, day });
-    if (failing && day === '2026-11-01') return { ok: false, status: 503, json: async () => ({ errors: ['temporary failure'] }) };
+    if (failing.has(day)) return { ok: false, status: 503, json: async () => ({ errors: ['temporary failure'] }) };
     return { ok: true, json: async () => ({ data: { viewer: { zones: [{ httpRequestsAdaptiveGroups: [] }] } } }) };
   };
   try {
@@ -44,12 +51,25 @@ test('missing days are retried after later days succeed', async () => {
     await collect({ DB, MAX_DAYS: 3 }, now);
     assert.deepEqual(calls.filter((c) => c.source === 'cloudflare').map((c) => c.day), ['2026-11-01', '2026-11-02', '2026-11-03']);
     calls.length = 0;
-    failing = false;
+    failing.clear();
     await collect({ DB, MAX_DAYS: 3 }, now);
     assert.deepEqual(calls, [{ source: 'cloudflare', day: '2026-11-01' }, { source: 'site', day: '2026-11-01' }]);
     calls.length = 0;
     await collect({ DB, MAX_DAYS: 3 }, now);
     assert.deepEqual(calls, []);
+
+    for (const day of ['2026-11-04', '2026-11-05', '2026-11-06']) failing.add(day);
+    await collect({ DB, MAX_DAYS: 3 }, new Date('2026-11-07T00:30:00Z'));
+    calls.length = 0;
+    await collect({ DB, MAX_DAYS: 3 }, new Date('2026-11-10T00:30:00Z'));
+    for (const source of ['cloudflare', 'site']) {
+      assert.deepEqual(calls.filter((c) => c.source === source).map((c) => c.day), ['2026-11-07', '2026-11-08', '2026-11-09']);
+    }
+    calls.length = 0;
+    failing.clear();
+    await collect({ DB, MAX_DAYS: 3 }, new Date('2026-11-10T00:30:00Z'));
+    assert.equal(calls.length, 6);
+    assert.ok(calls.every((c) => ['2026-11-04', '2026-11-05', '2026-11-06'].includes(c.day)));
   } finally {
     globalThis.fetch = originalFetch;
   }

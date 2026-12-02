@@ -13,6 +13,7 @@ use crate::time::now;
 pub use file_history::{FileState, FileDelta, FileChanges};
 #[path = "layout.rs"] mod layout;
 pub use layout::{relative, resolve};
+pub(crate) use layout::resolve_path;
 use layout::{parent_rel, join_rel};
 use crate::manifest::{FILE, Manifest, NOTES};
 #[path = "git_store.rs"] mod git_store;
@@ -351,12 +352,20 @@ pub(crate) fn write_atomic_after(path: &Path, bytes: &[u8], before_replace: impl
 /// `write_atomic`; without `sync_dir` the folder's entry is left for the
 /// caller to sync (a batch syncs each folder once, before its index).
 fn write_atomic_then(path: &Path, bytes: &[u8], sync_dir: bool, before_replace: impl FnOnce() -> Result<()>) -> Result<()> {
+    write_atomic_impl(path, sync_dir, |file| Ok(file.write_all(bytes)?), before_replace)
+}
+
+pub(crate) fn write_atomic_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()>, before_replace: impl FnOnce() -> Result<()>) -> Result<()> {
+    write_atomic_impl(path, true, write, before_replace)
+}
+
+fn write_atomic_impl(path: &Path, sync_dir: bool, write: impl FnOnce(&mut std::fs::File) -> Result<()>, before_replace: impl FnOnce() -> Result<()>) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let tmp = PathBuf::from(tmp);
     let result = (|| -> Result<()> {
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.sync_all()?;
         before_replace()?;
         std::fs::rename(&tmp, path)?;
@@ -1032,18 +1041,19 @@ impl Store {
             let order = self.new_child_order(parent)?;
             self.index.insert(id.to_string(), Meta { created: t, modified: t, rel, order, name: Some(doc.title.text.clone()), parent: parent.map(str::to_string), ..Default::default() });
         }
-        let r = self.write_doc(id, doc);
+        let r = self.write_doc(id, doc, false);
         if r.is_err() && new { self.index.remove(id); }
         r
     }
 
-    fn write_doc(&mut self, id: &str, doc: &Document) -> Result<Meta> {
+    fn write_doc(&mut self, id: &str, doc: &Document, restoring: bool) -> Result<Meta> {
         if let Some(meta) = self.index.get(id).filter(|m| !m.local())
             && let Some(expected) = self.loaded_titles.borrow().get(id) {
             let current = meta.name.as_deref().unwrap_or_default();
             anyhow::ensure!(current == expected || current == doc.title.text.trim(), "文档标题已被另一个实例修改，请重新载入磁盘版本");
         }
-        let disk = std::fs::read_to_string(self.path(id)).ok();
+        let disk = std::fs::read_to_string(self.path(id));
+        let disk = if restoring { Some(disk?) } else { disk.ok() };
         let (xml, copies) = self.serialize_with_copies(id, doc, disk.as_deref());
         if let Some(previous) = self.loaded.borrow().get(id) {
             let disk = disk.as_deref().ok_or_else(|| anyhow::anyhow!("无法读取文档"))?;
@@ -1053,6 +1063,7 @@ impl Store {
         // A Markdown file whose content did not change is left alone: its
         // formatting is the user's.
         let same = disk.as_deref().is_some_and(|d| d == xml || self.is_markdown(id) && self.parse_doc(id, d).is_ok_and(|was| self.serialize_doc(id, &was, Some(d)) == xml));
+        let mut restore_backup = None;
         if !same {
             // Images and attachments first, so the file never links to a missing one.
             if let Some(base) = self.base(id) {
@@ -1065,11 +1076,12 @@ impl Store {
                     self.copied.borrow_mut().entry(id.to_string()).or_default().insert(src.clone(), rel.clone());
                 }
             }
+            if restoring && let Some(previous) = disk.as_deref() {
+                let ext = if self.is_markdown(id) { "md" } else { "xml" };
+                restore_backup = crate::versions::write_snapshot(&self.history_base(), id, ext, previous, crate::time::now_ms(), true)?;
+            }
             self.write_file(&self.path(id), xml.as_bytes())?;
-            // The previous text is already in `disk`: a snapshot costs no
-            // extra read. History is best-effort — it never fails the save.
-            if let Some(previous) = disk.as_deref()
-                && previous != xml.as_str()
+            if !restoring && let Some(previous) = disk.as_deref()
                 && !self.index.get(id).is_some_and(Meta::local)
             {
                 let ext = if self.is_markdown(id) { "md" } else { "xml" };
@@ -1093,6 +1105,9 @@ impl Store {
         m.modified = t;
         let m = m.clone();
         self.save_index()?;
+        if let Some(backup) = restore_backup {
+            crate::versions::prune(&self.history_base(), id, &backup, self.settings().history_limit());
+        }
         if let Some(title) = &m.name { self.loaded_titles.borrow_mut().insert(id.to_string(), title.clone()); }
         Ok(m)
     }
@@ -1375,16 +1390,15 @@ impl Store {
         crate::versions::set_label(&self.history_base(), id, name, label, self.trash.contains_key(id))
     }
 
-    /// Restore never loses the present: the current on-disk text becomes a
-    /// snapshot first, then the chosen version is parsed for `save` to write.
-    pub fn restore_version(&self, id: &str, name: &str) -> Result<Document> {
+    /// Restore under the save lock, protecting the previous body before replacement.
+    pub fn restore_version(&mut self, id: &str, name: &str) -> Result<Document> {
+        let _lock = self.begin_write()?;
         anyhow::ensure!(!self.trash.contains_key(id), "回收站文档恢复后才能编辑");
-        let text = self.version_text(id, name)?;
-        let current = std::fs::read_to_string(self.path(id)).unwrap_or_default();
-        let ext = if self.is_markdown(id) { "md" } else { "xml" };
-        crate::versions::snapshot(&self.history_base(), id, ext, &current, crate::time::now_ms(), self.settings().history_limit(), true)?;
-        if let Some(commit) = git_store::git_commit_name(name) { return self.git_version_document(id, commit, false) }
-        self.parse_doc(id, &text)
+        anyhow::ensure!(self.index.contains_key(id), "文档不存在");
+        let doc = if let Some(commit) = git_store::git_commit_name(name) { self.git_version_document(id, commit, false)? }
+            else { self.version_document(id, name)? };
+        self.write_doc(id, &doc, true)?;
+        Ok(doc)
     }
 
     /// 手动保存版本: bypass the interval, still capped by the retention limit.
@@ -1544,6 +1558,29 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_restore_preserves_the_selected_snapshot() {
+        let lib = Lib::new("restore-conflict");
+        let mut store = lib.open();
+        let mut settings = store.settings(); settings.history_limit = Some(1); store.save_settings(&settings).unwrap();
+        let id = store.create_from(&doc_with("note", "selected")).unwrap();
+        store.save_version_now(&id).unwrap();
+        let name = store.versions(&id)[0].name.clone();
+        store.set_version_label(&id, &name, Some("Keep me")).unwrap();
+        store.save(&id, &doc_with("note", "local baseline")).unwrap();
+        lib.open().save(&id, &doc_with("note", "external")).unwrap();
+        assert!(store.restore_version(&id, &name).is_err());
+        assert_eq!(store.load(&id).unwrap().plain_text(), "external");
+        let versions = store.versions(&id);
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].name, name);
+        assert_eq!(versions[0].label.as_deref(), Some("Keep me"));
+        store.load_for_edit(&id, false).unwrap();
+        assert_eq!(store.restore_version(&id, &name).unwrap().plain_text(), "selected");
+        assert_eq!(store.load(&id).unwrap().plain_text(), "selected");
+        assert!(store.version_text(&id, &store.versions(&id)[0].name).unwrap().contains("external"));
+    }
+
+    #[test]
     fn completed_tree_worker_keeps_open_editors_conflict_baselines() {
         let lib = Lib::new("receive-tree");
         let mut s = lib.open();
@@ -1597,7 +1634,7 @@ mod tests {
         // Restoring first leaves a snapshot of the present.
         let restored = s.restore_version(&id, &name).unwrap();
         assert_eq!(restored.title.text, "first");
-        s.save(&id, &restored).unwrap();
+        assert_eq!(s.load(&id).unwrap().title.text, "first");
         assert!(s.versions(&id).len() >= 2);
         s.delete(&id).unwrap();
         assert!(!s.versions(&id).is_empty());

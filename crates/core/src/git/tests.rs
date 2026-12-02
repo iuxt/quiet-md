@@ -365,6 +365,45 @@ fn staging_assets_uses_lfs_and_incomplete_staged_libraries_do_not_commit() {
 }
 
 #[test]
+fn commit_and_push_requires_the_resources_referenced_by_staged_notes() {
+    let server = Library::new(); let remote = Repository::init_bare(&server.0).unwrap();
+    let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
+    let repo = lib.git(); configure(&repo, &server.0);
+    let auth = Auth::default();
+    let xml = store.create_from(&doc("XML")).unwrap();
+    let md = store.create_markdown(&doc("Markdown"), "").unwrap();
+    let mut restored = BTreeSet::new();
+    store.git_commit_and_push("initial", &auth, &mut restored).unwrap().sync.unwrap();
+    let old_head = repo.head_oid();
+    let xml_asset = "Files/XML attachment.bin";
+    let md_asset = "Files/Markdown attachment.bin";
+    std::fs::create_dir_all(lib.0.join("Files")).unwrap();
+    std::fs::write(lib.0.join(xml_asset), b"xml attachment").unwrap();
+    std::fs::write(lib.0.join(md_asset), b"markdown attachment").unwrap();
+    let xml_doc = crate::docxml::parse(&format!("<title>XML</title><source path=\"{xml_asset}\" name=\"attachment.bin\"/>")).unwrap();
+    store.save(&xml, &xml_doc).unwrap();
+    std::fs::write(store.file_path(&md).unwrap(), b"[attachment](../Files/Markdown%20attachment.bin)\n").unwrap();
+    store.git_stage(&format!("Notes/{xml}.xml"), true).unwrap();
+    store.git_stage(&format!("Notes/{md}.md"), true).unwrap();
+    let index = repo.index_tree().unwrap().id();
+    let error = store.git_commit_and_push("incomplete", &auth, &mut restored).err().unwrap();
+    assert!(error.to_string().contains("Files/"));
+    assert_eq!(repo.index_tree().unwrap().id(), index);
+    assert_eq!(repo.head_oid(), old_head);
+    assert_eq!(remote.refname_to_id("refs/heads/main").unwrap(), old_head);
+    store.git_stage(xml_asset, true).unwrap();
+    assert!(store.git_commit("still incomplete").unwrap_err().to_string().contains(md_asset));
+    store.git_stage(md_asset, true).unwrap();
+    store.git_commit_and_push("complete", &auth, &mut restored).unwrap().sync.unwrap();
+    let clone = Library::new(); LibraryRepo::clone_into(server.0.to_str().unwrap(), &clone.0, &auth).unwrap();
+    assert_eq!(std::fs::read(clone.0.join(xml_asset)).unwrap(), b"xml attachment");
+    assert_eq!(std::fs::read(clone.0.join(md_asset)).unwrap(), b"markdown attachment");
+    std::fs::remove_file(lib.0.join(md_asset)).unwrap();
+    store.git_stage(md_asset, true).unwrap();
+    assert!(store.git_commit("delete referenced asset").unwrap_err().to_string().contains(md_asset));
+}
+
+#[test]
 fn commits_use_lfs_pointers_and_history_tracks_ids_across_moves() {
     let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
     let id = store.create_from(&doc("First")).unwrap();
@@ -414,6 +453,12 @@ fn local_push_clone_pull_and_divergence_keep_documents_and_resources_safe() {
     assert!(!second.0.join("Images/remote/fetch.part").exists());
     assert!(!second.0.join(".quiet/thumbs").exists());
     assert!(second.git().status().unwrap().changes.is_empty());
+    let attachment = second.0.join("Files/report.pdf");
+    std::fs::File::options().write(true).open(&attachment).unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+    let attachment_time = std::fs::metadata(&attachment).unwrap().modified().unwrap();
+    // An LFS pointer left by an external checkout still needs materializing.
+    std::fs::write(second.0.join(&drawing.source), Pointer::of(b"drawing source").text()).unwrap();
     // Built-in sync still uses the configured remote if a Git client edits the mirror.
     let wrong_remote = server.0.join("missing");
     for lib in [&first, &second] { lib.git().repo.remote_set_url("origin", wrong_remote.to_str().unwrap()).unwrap(); }
@@ -423,6 +468,8 @@ fn local_push_clone_pull_and_divergence_keep_documents_and_resources_safe() {
     assert!(b.git_pull(&Auth::default()).unwrap());
     assert_eq!(b.load(&id).unwrap().title.text, "Remote update");
     assert_eq!(std::fs::read(second.0.join("Images/test.png")).unwrap(), b"changed image");
+    assert_eq!(std::fs::metadata(&attachment).unwrap().modified().unwrap(), attachment_time);
+    assert_eq!(std::fs::read(second.0.join(&drawing.source)).unwrap(), b"drawing source");
     b.rename(&id, "Local draft").unwrap();
     assert!(b.git_pull(&Auth::default()).is_err());
     assert_eq!(b.load(&id).unwrap().title.text, "Local draft");
@@ -741,14 +788,12 @@ fn failed_fast_forward_restores_files_head_and_index() {
     let old_head = repo.repo.head().unwrap().target().unwrap();
     let old_index = std::fs::read(repo.repo.path().join("index")).unwrap();
     let old_body = std::fs::read(store.file_path(&id).unwrap()).unwrap();
-    let mut content = BTreeMap::new();
-    for path in repo.files().unwrap() { content.insert(path.clone(), std::fs::read(lib.0.join(path)).unwrap()); }
     let path = store.file_path(&id).unwrap().strip_prefix(&lib.0).unwrap().to_str().unwrap().to_string();
-    content.insert(path, b"<title>replacement</title><p>changed</p>".to_vec());
+    let changed = repo.repo.blob(b"<title>replacement</title><p>changed</p>").unwrap();
     // A locked ref makes the final atomic HEAD update fail after files were written.
     let lock = repo.repo.path().join("refs/heads/main.lock"); std::fs::write(&lock, "locked").unwrap();
     let tree = repo.repo.head().unwrap().peel_to_tree().unwrap();
-    assert!(repo.apply(&content, &tree, old_head, "main", old_head).is_err());
+    assert!(repo.apply_updates(&BTreeMap::from([(path.as_str(), Some(changed))]), &tree, old_head, "main", old_head, "test").is_err());
     assert_eq!(std::fs::read(store.file_path(&id).unwrap()).unwrap(), old_body);
     assert_eq!(repo.repo.head().unwrap().target().unwrap(), old_head);
     assert_eq!(std::fs::read(repo.repo.path().join("index")).unwrap(), old_index);

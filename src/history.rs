@@ -298,15 +298,9 @@ impl Workspace {
         let Some((id, name)) = self.history.as_ref().and_then(|h| h.selected.clone().map(|n| (h.id.clone(), n))) else { return };
         let doc = match self.store.restore_version(&id, &name) {
             Ok(d) => d,
-            Err(e) => return self.set_history_error(e.to_string(), cx),
+            Err(e) => return self.set_history_error(crate::settings::diagnostic(&e.to_string()), cx),
         };
-        // Leave the preview first: from here on the editor holds the live
-        // document again, and `flush` must work.
         self.close_history(cx);
-        if self.store.save(&id, &doc).is_err() {
-            self.show_toast_kind(crate::editor_ui::ToastKind::Error, crate::settings::tr("恢复失败：当前版本未被改动。", "Restore failed; the current version was left alone."), cx);
-            return;
-        }
         if let Some(ed) = &self.editor {
             ed.update(cx, |e, cx| e.receive_document(&Core::new(doc), cx));
         }

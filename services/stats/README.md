@@ -38,7 +38,7 @@ npx wrangler@4 secret put GITHUB_TOKEN                       # optional: any tok
 npx wrangler@4 deploy
 ```
 
-Each run fills in missing Cloudflare days, oldest first, with up to `MAX_DAYS` (3) attempts per source. Failed days stay eligible even when later days succeed. After a longer gap, or for the first fill, run the same collector from a machine:
+Each run makes up to `MAX_DAYS` (3) Cloudflare attempts per source. Days with fewer attempts get priority, with older days first when attempts tie. Failed days stay eligible after later days succeed. After a longer gap, or for the first fill, run the same collector from a machine:
 
 ```sh
 CF_API_TOKEN=<token with Analytics Read and D1 Edit> node backfill.mjs [days]

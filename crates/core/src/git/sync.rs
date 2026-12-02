@@ -40,13 +40,8 @@ impl LibraryRepo {
         validate_tree(&self.repo, &next_files)?;
         validate_tree(&self.repo, &tree_files(&self.repo, &merged_index)?)?;
         // Local commits can reference new LFS objects the server doesn't have yet.
-        let lfs = self.download_assets(&config, auth, &upstream)?;
-        let mut updates = BTreeMap::new();
-        for (path, oid) in &next_files {
-            if previous_files.get(path) != Some(oid) { updates.insert(path.clone(), Some(self.checkout_bytes(&lfs, path, *oid)?)); }
-        }
-        for path in previous_files.keys().filter(|path| !next_files.contains_key(*path)) { updates.insert(path.clone(), None); }
-        let updates = updates.iter().map(|(path, bytes)| (path.clone(), bytes.as_deref())).collect();
+        self.download_assets(&config, auth, &upstream)?;
+        let updates = file_updates(&previous_files, &next_files);
         self.check_sync_branch()?;
         ensure!(self.head_oid() == local.id() && self.config()? == config && self.index_tree()?.id() == index.id()
             && self.working_tree(false)? == working.id(), "同步期间本地文档库发生变化，请重试");
@@ -91,7 +86,9 @@ impl LibraryRepo {
             let tree = self.merge_library_trees(&current.tree()?, &onto.tree()?, &commit.tree()?)?;
             if tree != onto.tree_id() {
                 let tree = self.repo.find_tree(tree)?;
-                validate_tree(&self.repo, &tree_files(&self.repo, &tree)?)?;
+                let files = tree_files(&self.repo, &tree)?;
+                validate_tree(&self.repo, &files)?;
+                self.validate_commit_assets(&files, Some(&onto.tree()?))?;
                 let id = self.repo.commit(None, &commit.author(), &committer, commit.message_raw()?, &tree, &[&onto])?;
                 onto = self.repo.find_commit(id)?;
             }
