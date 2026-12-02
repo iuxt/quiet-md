@@ -83,10 +83,6 @@ impl Tabs {
         }
     }
 
-    pub(crate) fn remove_document(&mut self, id: &str) {
-        if let Some(tab) = self.get(id) { self.remove(tab.key); }
-    }
-
     fn remove(&mut self, key: usize) {
         let Some(i) = self.items.iter().position(|tab| tab.key == key) else { return };
         self.items.remove(i);
@@ -140,6 +136,23 @@ impl Workspace {
         self.place_menu = None;
         self.show_view(View::NewTab, cx);
         window.focus(&self.focus);
+    }
+
+    pub(crate) fn leave_removed_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.current.clone() else { return };
+        let showing = self.view == View::Doc;
+        self.close_history(cx);
+        if showing { self.close_search(window, cx); }
+        if showing && !self.quick_note {
+            if let Some(tab) = self.tabs.get_mut(&id) {
+                tab.document = None;
+                tab.parked = None;
+                let key = tab.key;
+                self.tabs.activate(key);
+            } else { self.tabs.insert(None); }
+        } else if let Some(tab) = self.tabs.get(&id) { self.tabs.remove(tab.key); }
+        self.leave_document(window, cx);
+        if showing { self.show_new_tab_page(window, cx); }
     }
 
     fn tab_page_visible(&self) -> bool {

@@ -830,7 +830,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Move documents to the trash; if the open one goes, open the next.
+    /// Move documents to the trash, clearing the current tab if its document goes.
     pub fn delete_docs(&mut self, ids: &[String], window: &mut Window, cx: &mut Context<Self>) {
         if self.store.file_task_busy() || self.file_history.busy || self.tree_writes_pending() { return; }
         // A page goes with its child pages: each topmost page is
@@ -880,30 +880,14 @@ impl Workspace {
             let _ = this.update_in(cx, |w, window, cx| {
                 w.store.receive_tree(writer);
                 drop(task_guard);
-                if w.current.as_ref().is_some_and(|c| done.deleted.contains(c)) {
-                    w.close_history(cx);
-                    if let Some(id) = &w.current { w.tabs.remove_document(id); }
-                    w.leave_document(window, cx);
-                }
                 w.sync_peers(cx, &listed.entries, Some(&listed.trash));
                 w.entries = listed.entries; w.trash = listed.trash;
-                w.prune_tabs();
-                w.row_menu = None;
-                if w.current.is_none() && w.view != View::NewTab {
-                    let view = w.view;
-                    if w.tabs.selected_is_blank() {
-                        if view == View::Doc { w.show_new_tab_page(window, cx); }
-                    } else {
-                        let next = w.tabs.selected_document().map(str::to_string)
-                            .or_else(|| w.entries.first().map(|e| e.id.clone()));
-                        if next.is_some_and(|id| w.try_open(&id, window, cx)) {
-                            w.view = view;
-                        } else if view == View::Doc {
-                            w.view = View::Home;
-                            window.focus(&w.focus);
-                        }
-                    }
+                if w.current.as_ref().is_some_and(|c| done.deleted.contains(c)) {
+                    w.leave_removed_document(window, cx);
                 }
+                w.prune_tabs();
+                w.sort();
+                w.row_menu = None;
                 w.remember_file_changes(done.changes, crate::settings::tr("删除", "Delete"));
                 w.sync_sub_pages(cx);
                 let mut errors = done.errors;
@@ -1917,12 +1901,29 @@ pub(crate) fn check_document_safety(phase: &str, cx: &mut App) {
         let handle = cx.windows().into_iter().find_map(|w| w.downcast::<Workspace>()).unwrap();
         handle.update(cx, |w, window, cx| {
             assert!(!w.store.file_task_busy());
-            if phase == "delete" {
-                let id = w.current.clone().unwrap();
-                w.delete_docs(&[id], window, cx);
-            } else {
-                assert!(matches!(w.view, View::Doc));
-                assert!(w.current.is_some() && w.editor.is_some());
+            match phase {
+                "imported" => {
+                    assert_eq!(w.view, View::Doc);
+                    assert!(w.current.is_some() && w.editor.is_some());
+                }
+                "delete" => {
+                    let id = w.current.clone().unwrap();
+                    w.delete_docs(&[id], window, cx);
+                }
+                "reopen" => {
+                    let other = w.entries.iter().find(|e| e.title == "Preview safety").unwrap().id.clone();
+                    let restored = w.entries.iter().find(|e| e.title == "Imported safety").unwrap().id.clone();
+                    assert!(w.try_open(&other, window, cx));
+                    assert!(w.open_target(&restored, true, window, cx));
+                }
+                "deleted" | "deleted-again" => {
+                    assert_eq!(w.view, View::NewTab);
+                    assert!(w.current.is_none() && w.editor.is_none() && w.tabs.selected_is_blank());
+                    let other = w.entries.iter().find(|e| e.title == "Preview safety").unwrap();
+                    if phase == "deleted-again" { assert!(w.tabs.get(&other.id).unwrap().parked.is_some()); }
+                    assert!(w.trash.iter().any(|e| e.title == "Imported safety"));
+                }
+                _ => panic!("unknown document safety check {phase}"),
             }
         }).unwrap();
     }

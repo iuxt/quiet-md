@@ -51,7 +51,7 @@ python3 tools/harness/compare.py tools/harness/examples/menus.txt <旧版二进�
 
 `python3 tools/harness/trash.py` 在临时文档库中验证回收站父子文档浏览、XML / Markdown 只读打开、本地历史预览、历史另存副本及恢复后编辑，并核对查看期间正文与历史未被改写。
 
-`python3 tools/harness/document_safety.py` 验证多窗口历史预览保留最新编辑、导入成功后打开正文、删除后打开下一篇，以及主页和侧栏混合拖入多个文件夹与文件；只使用临时文档库。
+`python3 tools/harness/document_safety.py` 验证多窗口历史预览保留最新编辑、导入成功后打开正文、删除和重做删除后回到新建标签页，以及主页和侧栏混合拖入多个文件夹与文件；只使用临时文档库。
 
 `python3 tools/harness/tabs.py` 在临时文档库验证新标签页的最近编辑列表、从侧栏打开、快捷键、滚动位置与撤销、文档去重、跨窗口更新、保存冲突与关闭标签。
 

@@ -43,6 +43,12 @@ check-document-safety delete
 wait 1600
 check-document-safety deleted
 shot deleted
+key cmd-z
+wait 800
+check-document-safety reopen
+key cmd-shift-z
+wait 800
+check-document-safety deleted-again
 click 75 66
 wait 400
 filedrag 700 300 {incoming / 'FolderA'}|{incoming / 'FolderB'}|{incoming / 'Loose.md'}
@@ -64,7 +70,7 @@ subprocess.run([sys.executable, str(here / "run.py"), str(script), str(source), 
                check=True, timeout=60, env=dict(os.environ, FDL_NOBLINK="1"))
 log = (run / "log").read_text()
 assert "panicked" not in log, log
-for phase in ["preview", "imported", "delete", "deleted"]:
+for phase in ["preview", "imported", "delete", "deleted", "reopen", "deleted-again"]:
     assert f"document-safety: {phase} checked" in log, log
 manifest = json.loads((run / "lib/quiet.json").read_text())
 notes = manifest["notes"]

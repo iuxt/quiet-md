@@ -154,11 +154,7 @@ impl Workspace {
                             if let Some(entry) = w.entries.iter().find(|e| e.id == id) {
                                 if let Some(ed) = &w.editor { let title = entry.title.clone(); let _ = w.store.accept_file_title(&id, &title); ed.update(cx, |e, cx| e.receive_file_title(&title, cx)); }
                             } else if !w.trash_document {
-                                w.close_history(cx);
-                                w.tabs.remove_document(&id);
-                                w.leave_document(window, cx);
-                                w.view = View::Home;
-                                window.focus(&w.focus);
+                                w.leave_removed_document(window, cx);
                             }
                         }
                         w.prune_tabs();

@@ -193,7 +193,7 @@ impl Workspace {
         }).detach();
     }
 
-    fn refresh_after_git(&mut self, restored: Option<&BTreeSet<String>>, baselines: &HashMap<String, Arc<String>>, window: &Window, cx: &mut Context<Self>) {
+    fn refresh_after_git(&mut self, restored: Option<&BTreeSet<String>>, baselines: &HashMap<String, Arc<String>>, window: &mut Window, cx: &mut Context<Self>) {
         self.entries = self.store.list(); self.sort();
         if !self.unsaved && let Some(id) = self.current.clone() {
             if let Some(entry) = self.entries.iter().find(|e| e.id == id) {
@@ -207,9 +207,7 @@ impl Workspace {
                     }
                 }
             } else if !self.trash_document {
-                self.tabs.remove_document(&id);
-                self.leave_document(window, cx);
-                if self.view != crate::app::View::Git { self.show_view(crate::app::View::Home, cx); }
+                self.leave_removed_document(window, cx);
             }
         }
         self.prune_tabs();
