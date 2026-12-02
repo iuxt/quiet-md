@@ -3,7 +3,7 @@
 //! A Markdown file can carry its pictures inline, as
 //! `![alt](data:image/png;base64,…)`. Everything else in the editor reads
 //! images from disk, so opening such a file writes each payload into the
-//! library's `Images/` folder and points the block there. The Markdown file
+//! document's `Images/<UUID>/` folder and points the block there. The Markdown file
 //! keeps its base64 until the document is saved; from then on the image is an
 //! ordinary asset, exported like a pasted one.
 //!
@@ -15,38 +15,38 @@ use std::path::Path;
 use base64::Engine;
 
 use crate::model::{Block, BlockKind};
-use crate::store::IMAGE;
+use sha2::{Digest, Sha256};
 
 /// Longest payload that is written out; one image pasted by hand is capped at
 /// the same 20 MB (`src/editor/image.rs`).
 const MAX_BYTES: u64 = 20 * 1024 * 1024;
 
-/// Writes every inline image under `root/Images` and rewrites its `src` to the
+/// Writes every inline image under the document's image folder and rewrites its `src` to the
 /// library-relative path. Returns how many were written. A payload that is too
 /// big, isn't an image this app can show, or doesn't decode is left alone — the
 /// block then shows `图片不可用` and the file keeps its own bytes.
-pub fn absorb(blocks: &mut [Block], root: &Path) -> usize {
+pub fn absorb(blocks: &mut [Block], root: &Path, id: &str) -> usize {
     let mut n = 0;
     for b in blocks.iter_mut() {
-        n += absorb(&mut b.children, root);
+        n += absorb(&mut b.children, root, id);
         if let BlockKind::Table(t) = &mut b.kind {
             for cell in t.rows.iter_mut().flatten() {
-                n += absorb(&mut cell.blocks, root);
+                n += absorb(&mut cell.blocks, root, id);
             }
         }
         let BlockKind::Image { src_kind, src, .. } = &mut b.kind else { continue };
-        let Some((bytes, ext)) = inline_image(src) else { continue };
-        let name = format!("b64-{:016x}.{ext}", hash(&bytes));
-        let dir = root.join(IMAGE);
-        let path = dir.join(&name);
-        if !path.is_file() && (std::fs::create_dir_all(&dir).is_err() || std::fs::write(&path, &bytes).is_err()) {
-            continue;
-        }
-        *src = format!("{IMAGE}/{name}");
-        *src_kind = "src".into();
+        let Ok(Some(path)) = store_inline(root, id, src) else { continue };
+        *src = path;
+        *src_kind = "path".into();
         n += 1;
     }
     n
+}
+
+pub(crate) fn store_inline(root: &Path, id: &str, src: &str) -> anyhow::Result<Option<String>> {
+    let Some((bytes, ext)) = inline_image(src) else { return Ok(None) };
+    let name = format!("b64-{:x}.{ext}", Sha256::digest(&bytes));
+    crate::store::write_image(root, id, &name, &bytes).map(Some)
 }
 
 /// The bytes and extension of a `data:image/…;base64,…` source.
@@ -91,20 +91,11 @@ fn sniff(b: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// FNV-1a, 64 bit: a short, stable name for the payload. A collision only
-/// costs a wrong picture, so the bar is "never happens by accident".
-fn hash(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h ^ (bytes.len() as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::IMAGE;
+    const ID: &str = "11111111-1111-4111-8111-111111111111";
 
     fn png(payload: &[u8]) -> String {
         format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(payload))
@@ -130,16 +121,16 @@ mod tests {
         let bytes = b"\x89PNG\r\n\x1a\npayload";
         let mut blocks = vec![image_block(&png(bytes))];
 
-        assert_eq!(absorb(&mut blocks, &root), 1);
+        assert_eq!(absorb(&mut blocks, &root, ID), 1);
         let src = src_of(&blocks[0]).to_string();
-        assert!(src.starts_with("Images/b64-") && src.ends_with(".png"), "{src}");
+        assert!(src.starts_with(&format!("Images/{ID}/b64-")) && src.ends_with(".png"), "{src}");
         assert_eq!(std::fs::read(root.join(&src)).unwrap(), bytes);
 
         // Opening the file again reuses the same asset instead of a new copy.
         let mut again = vec![image_block(&png(bytes))];
-        assert_eq!(absorb(&mut again, &root), 1);
+        assert_eq!(absorb(&mut again, &root, ID), 1);
         assert_eq!(src_of(&again[0]), src);
-        assert_eq!(std::fs::read_dir(root.join(IMAGE)).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(root.join(IMAGE).join(ID)).unwrap().count(), 1);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -156,7 +147,7 @@ mod tests {
             "Images/pasted.png".to_string(),
         ];
         let mut blocks: Vec<Block> = cases.iter().map(|c| image_block(c)).collect();
-        assert_eq!(absorb(&mut blocks, &root), 0);
+        assert_eq!(absorb(&mut blocks, &root, ID), 0);
         for (b, c) in blocks.iter().zip(&cases) {
             assert_eq!(src_of(b), c);
         }
@@ -171,7 +162,7 @@ mod tests {
         cell.blocks = vec![image_block(&png(b"\x89PNG\r\n\x1a\nin a cell"))];
         let table = crate::model::Table { col_widths: vec![100.], header_rows: 0, header_col: false, rows: vec![vec![cell]] };
         let mut blocks = vec![Block::new(BlockKind::Table(table), Default::default())];
-        assert_eq!(absorb(&mut blocks, &root), 1);
+        assert_eq!(absorb(&mut blocks, &root, ID), 1);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

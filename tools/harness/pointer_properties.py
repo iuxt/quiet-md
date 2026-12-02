@@ -25,14 +25,14 @@ marker = "CARET_MARKER"
 def fixture(name, target):
     source = work / (name + "-source")
     (source / "Notes").mkdir(parents=True)
-    (source / "Images").mkdir()
-    (source / "Files").mkdir()
-    Image.new("RGB", (300, 120), (70, 140, 180)).save(source / "Images/sample.png")
-    (source / "Files/sample.txt").write_text("ATTACHMENT PREVIEW\nSecond line\nThird line\n")
+    (source / f"Images/{doc_id}").mkdir(parents=True)
+    (source / f"Files/{doc_id}").mkdir(parents=True)
+    Image.new("RGB", (300, 120), (70, 140, 180)).save(source / f"Images/{doc_id}/sample.png")
+    (source / f"Files/{doc_id}/sample.txt").write_text("ATTACHMENT PREVIEW\nSecond line\nThird line\n")
     (source / ".quiet").mkdir()
     (source / "quiet.json").write_text(json.dumps({
-        "version": 2, "folders": [], "trash": [],
-        "notes": [{"id": doc_id, "title": "Pointer property regression", "filename": f"{doc_id}.xml", "createdAt": 1, "updatedAt": 1}],
+        "version": 4, "trash": [],
+        "notes": [{"id": doc_id, "title": "Pointer property regression", "filename": f"{doc_id}.xml", "createdAt": "1970-01-01T00:00:01Z", "updatedAt": "1970-01-01T00:00:01Z"}],
     }))
     (source / ".quiet/preferences.json").write_text(json.dumps({
         "theme": "craft", "appearance": "light", "english": True, "quick_hotkey": False, "remote_images": False,
@@ -89,8 +89,8 @@ def setup(activate=""):
 settle = "move 1150 820\nwait 600\n"
 save = "wait 700\nkey cmd-s\nwait 300\n"
 callout = '<callout emoji="💡" background-color="light-orange" border-color="orange"><p>CALLOUT TARGET</p></callout>'
-image = '<img src="Images/sample.png" width="300" height="120" align="left"/>'
-file_card = '<figure view-type="Card"><source path="Files/sample.txt" name="sample.txt"/></figure>'
+image = f'<img src="Images/{doc_id}/sample.png" width="300" height="120" align="left"/>'
+file_card = f'<figure view-type="Card"><source path="Files/{doc_id}/sample.txt" name="sample.txt"/></figure>'
 countdown = '<countdown duration="0" start-time="0" notify="false" color="#FF8800" timing="duration"/>'
 expire = int(datetime(2030, 1, 1, 16).timestamp() * 1000)
 reminder = f'<p>REMINDER <time expire-time="{expire}" notify-time="{expire}" should-notify="true">Date</time></p>'
@@ -227,8 +227,8 @@ specs = {
     'image_center': (image, image_select, 'click 537 281\n', attribute('img', 'align', 'center'), 'atomic', True),
     'image_right': (image, image_select, 'click 569 281\n', attribute('img', 'align', 'right'), 'atomic', True),
     'image_left': (image.replace('align="left"', 'align="center"'), 'click 740 350\nwait 300\n', 'click 749 281\n', attribute('img', 'align', 'left'), 'atomic', True),
-    'file_preview': (file_card, file_select, 'click 615 266\n', attribute('figure', 'view-type', 'Preview'), 'atomic', True),
-    'file_card': (file_card.replace('Card', 'Preview'), file_select, 'click 777 187\n', attribute('figure', 'view-type', 'Card'), 'atomic', True),
+    'file_preview': (file_card, file_select, 'click 631 301\n', attribute('figure', 'view-type', 'Preview'), 'atomic', True),
+    'file_card': (file_card.replace('Card', 'Preview'), file_select, 'click 793 229\n', attribute('figure', 'view-type', 'Card'), 'atomic', True),
     'callout_text': (callout, '', palette_open+'click 700 350\n', attribute('callout', 'text-color', 'red'), 'anchor', True),
     'callout_border': (callout, '', palette_open+'click 804 408\n', attribute('callout', 'border-color', 'blue'), 'anchor', True),
     'callout_fill': (callout, '', palette_open+'click 804 465\n', attribute('callout', 'background-color', 'light-blue'), 'anchor', True),

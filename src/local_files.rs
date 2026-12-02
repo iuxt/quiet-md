@@ -102,7 +102,6 @@ impl Workspace {
         let new_tab = m.id.clone();
         let row = |id: &'static str, glyph: &'static str, label: &'static str| crate::ui::menu_row(id, SharedString::from(id)).child(icon(glyph, 16., Theme::icon())).child(label);
         let pos = if m.pos.x < px(0.) { point(-m.pos.x, m.pos.y + px(22.)) } else { m.pos };
-        let shown = if cfg!(target_os = "macos") { tr("在访达中显示", "Show in Finder") } else if cfg!(target_os = "windows") { tr("在文件资源管理器中显示", "Show in File Explorer") } else { tr("在文件管理器中显示", "Show in File Manager") };
         vec![deferred(anchored().position(pos).snap_to_window_with_margin(px(8.)).child(popover().id("local-row-menu").occlude().w(px(200.)).py(px(crate::ui::MENU_PAD_Y))
             .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.row_menu = None; cx.notify(); }))
             .when(!self.quick_note, |d| d.child(row("lr-tab", "doc-md", tr("在新标签页中打开", "Open in New Tab"))
@@ -111,9 +110,9 @@ impl Workspace {
                 }))))
             .child(row("lr-import", "folder-input", tr("导入到文档库", "Import into library")).on_click(cx.listener(move |w, _, window, cx| w.import_local(&import, window, cx))))
             .child(row("lr-rename", "square-pen", tr("重命名", "Rename")).on_click(cx.listener(move |w, _, window, cx| w.start_rename(&rename, window, cx))))
-            .child(row("lr-reveal", "folder", shown).on_click(cx.listener(move |w, _, _, cx| {
+            .child(row("lr-reveal", "folder", crate::ui::reveal_file_label()).on_click(cx.listener(move |w, _, _, cx| {
                 w.row_menu = None;
-                if let Some(p) = w.store.local_path(&reveal) { cx.reveal_path(&p); }
+                w.reveal_document(&reveal, cx);
                 cx.notify();
             })))
             .child(row("lr-forget", "x", tr("从列表中移除", "Remove from list")).on_click(cx.listener(move |w, _, window, cx| w.forget_local(&forget, window, cx))))))

@@ -573,7 +573,10 @@ impl Editor {
         if let Some(url) = self.link_ui.click.take()
             && self.core.sel.is_collapsed()
         {
-            open(cx, &normalize(&url));
+            if crate::store::markdown_asset_dir(&url).is_some() {
+                let path = crate::store::linked_asset_path(&crate::store::Store::root_dir(), &url);
+                self.open_file(path.as_deref(), cx);
+            } else { open(cx, &normalize(&url)); }
         }
     }
 

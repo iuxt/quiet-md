@@ -50,6 +50,12 @@ fn divider() -> Div {
 }
 
 impl Workspace {
+    pub(crate) fn reveal_document(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !crate::ui::reveal_file(self.store.file_path(id).as_deref(), cx) {
+            self.show_toast_kind(crate::ui::ToastKind::Error, crate::settings::text("文件不存在"), cx);
+        }
+    }
+
     pub(crate) fn close_doc_menu(&mut self, cx: &mut Context<Self>) {
         self.doc_menu = false;
         self.doc_sub = None;
@@ -123,16 +129,13 @@ impl Workspace {
     }
 
     pub(crate) fn write_note_copy(&mut self, id: &str, mut doc: crate::model::Document, parent: Option<&str>) -> anyhow::Result<String> {
-        let root = self.store.library_root();
         if self.store.is_markdown(id) {
-            if let Some(path) = self.store.local_path(id) {
-                if let Some(dir) = path.parent() { crate::markdown::wiki_images(&mut doc.blocks, dir, None); }
-                crate::editor::image::copy_local_markdown_images(&root, &mut doc.blocks).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if let Some(path) = self.store.local_path(id) && let Some(dir) = path.parent() {
+                crate::markdown::wiki_images(&mut doc.blocks, dir, None);
             }
             let front = self.store.front_matter_of(id);
             self.store.create_markdown_in(&doc, &front, parent)
         } else {
-            crate::store::Store::copy_drawings(&root, &mut doc.blocks)?;
             self.store.create_from_in(&doc, parent)
         }
     }
@@ -168,10 +171,13 @@ impl Workspace {
         };
         let sub_bounds = self.doc_sub_bounds.clone();
         let (pin_id, star_id, mv_id, del_id, dup_id, print_id) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+        let reveal_id = id.clone();
+        let reveal_label = crate::ui::reveal_file_label();
+        let menu_w = crate::ui::icon_menu_width(reveal_label, MENU_W, window);
         let menu = popover()
             .id("doc-menu")
             .occlude()
-            .w(px(MENU_W))
+            .w(menu_w)
             .py(px(PAD))
             .flex()
             .flex_col()
@@ -235,6 +241,14 @@ impl Workspace {
                     .on_hover(hover_sub(Some(DocSub::Download))),
             )
             .child(divider())
+            .child(
+                menu_item("dm-reveal", "folder", reveal_label, false, false)
+                    .on_hover(hover_sub(None))
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        w.close_doc_menu(cx);
+                        w.reveal_document(&reveal_id, cx);
+                    })),
+            )
             .when(crate::printing::SUPPORTED, |d| d.child(
                 menu_item("dm-print", "printer", crate::settings::text("打印"), false, false)
                     .on_hover(hover_sub(None))
@@ -281,7 +295,7 @@ impl Workspace {
                 .into_any_element(),
         ];
         // Submenus open to the left, 4px from the menu, level with their item.
-        let sub_at = point(right - px(MENU_W + 4.), px(0.));
+        let sub_at = point(right - menu_w - px(4.), px(0.));
         let item_top = |k: usize, d: usize| f32::from(menu_top) + item_top(k, d);
         let record = self.doc_sub_bounds.clone();
         record.set(None);
@@ -309,7 +323,7 @@ impl Workspace {
                 },
             )),
             Some(DocSub::More) => Some((
-                if crate::printing::SUPPORTED { item_top(10 + usize::from(managed), 6) } else { item_top(9 + usize::from(managed), 5) } - 1. - PAD,
+                if crate::printing::SUPPORTED { item_top(11 + usize::from(managed), 6) } else { item_top(10 + usize::from(managed), 5) } - 1. - PAD,
                 popover()
                     .id("dm-more-menu")
                     .occlude()

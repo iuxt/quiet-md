@@ -30,7 +30,7 @@ fn opening_a_library_initializes_local_git_and_its_rules() {
     for path in ["Images/test.png", "Files/dir/file.bin", "Drawings/test.excalidraw"] {
         assert_eq!(repo.repo.get_attr(Path::new(path), "filter", git2::AttrCheckFlags::empty()).unwrap(), Some("lfs"));
     }
-    for path in ["private.txt", ".quiet/format.json", ".quiet/.lock", ".quiet/history/old.xml", ".quiet/trash/old.xml", "Images/remote/cache.part"] {
+    for path in ["private.txt", ".quiet/format.json", ".quiet/.lock", ".quiet/history/old.xml", ".quiet/trash/old.xml", ".quiet/remote-images/cache.part"] {
         assert!(repo.repo.status_should_ignore(Path::new(path)).unwrap(), "{path}");
     }
     for path in [MANIFEST, "Notes/current.xml", "Images/current.png"] {
@@ -375,14 +375,15 @@ fn commit_and_push_requires_the_resources_referenced_by_staged_notes() {
     let mut restored = BTreeSet::new();
     store.git_commit_and_push("initial", &auth, &mut restored).unwrap().sync.unwrap();
     let old_head = repo.head_oid();
-    let xml_asset = "Files/XML attachment.bin";
-    let md_asset = "Files/Markdown attachment.bin";
-    std::fs::create_dir_all(lib.0.join("Files")).unwrap();
+    let xml_asset = &format!("Files/{xml}/XML attachment.bin");
+    let md_asset = &format!("Files/{md}/Markdown attachment.bin");
+    std::fs::create_dir_all(lib.0.join("Files").join(&xml)).unwrap();
+    std::fs::create_dir_all(lib.0.join("Files").join(&md)).unwrap();
     std::fs::write(lib.0.join(xml_asset), b"xml attachment").unwrap();
     std::fs::write(lib.0.join(md_asset), b"markdown attachment").unwrap();
     let xml_doc = crate::docxml::parse(&format!("<title>XML</title><source path=\"{xml_asset}\" name=\"attachment.bin\"/>")).unwrap();
     store.save(&xml, &xml_doc).unwrap();
-    std::fs::write(store.file_path(&md).unwrap(), b"[attachment](../Files/Markdown%20attachment.bin)\n").unwrap();
+    std::fs::write(store.file_path(&md).unwrap(), format!("[attachment](../{}#page=1)\n", md_asset.replace(' ', "%20"))).unwrap();
     store.git_stage(&format!("Notes/{xml}.xml"), true).unwrap();
     store.git_stage(&format!("Notes/{md}.md"), true).unwrap();
     let index = repo.index_tree().unwrap().id();
@@ -398,9 +399,46 @@ fn commit_and_push_requires_the_resources_referenced_by_staged_notes() {
     let clone = Library::new(); LibraryRepo::clone_into(server.0.to_str().unwrap(), &clone.0, &auth).unwrap();
     assert_eq!(std::fs::read(clone.0.join(xml_asset)).unwrap(), b"xml attachment");
     assert_eq!(std::fs::read(clone.0.join(md_asset)).unwrap(), b"markdown attachment");
+    let mut cloned = clone.store();
+    let version = format!("git:0-{}", repo.head_oid());
+    let historic = cloned.version_copy_document(&md, &version).unwrap();
+    let copy = cloned.create_markdown(&historic, "").unwrap();
+    let note = cloned.load(&copy).unwrap();
+    let source = &note.asset_sources()[0];
+    assert!(source.starts_with(&format!("../Files/{copy}/")) && source.ends_with("#page=1"));
+    assert_eq!(std::fs::read(crate::store::linked_asset_path(&clone.0, source).unwrap()).unwrap(), b"markdown attachment");
     std::fs::remove_file(lib.0.join(md_asset)).unwrap();
     store.git_stage(md_asset, true).unwrap();
     assert!(store.git_commit("delete referenced asset").unwrap_err().to_string().contains(md_asset));
+}
+
+#[test]
+fn commits_reject_new_cross_document_asset_references_in_both_formats() {
+    let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
+    let source = store.create_from(&doc("Source")).unwrap();
+    let xml = store.create_from(&doc("XML")).unwrap();
+    let md = store.create_markdown(&doc("Markdown"), "").unwrap();
+    let asset = format!("Files/{source}/report.pdf");
+    std::fs::create_dir_all(lib.0.join("Files").join(&source)).unwrap();
+    std::fs::write(lib.0.join(&asset), b"report").unwrap();
+    let repo = lib.git(); configure(&repo, &Library::new().0);
+    repo.commit("initial").unwrap();
+    let xml_path = store.file_path(&xml).unwrap();
+    let original = std::fs::read(&xml_path).unwrap();
+    std::fs::write(&xml_path, format!("<title>XML</title><p><source path=\"{asset}\" name=\"report\"/></p>")).unwrap();
+    assert!(repo.commit("shared xml asset").unwrap_err().to_string().contains("不属于该文档"));
+    std::fs::write(&xml_path, original).unwrap();
+    std::fs::write(store.file_path(&md).unwrap(), format!("[report](../%46iles/{source}/report.pdf)\n")).unwrap();
+    assert!(repo.commit("shared markdown asset").unwrap_err().to_string().contains("不属于该文档"));
+
+    let head = repo.repo.head().unwrap().peel_to_commit().unwrap();
+    let tree = repo.repo.find_tree(repo.working_tree(false).unwrap()).unwrap();
+    let signature = Signature::now("Test", "test@example.invalid").unwrap();
+    let incoming = repo.repo.commit(None, &signature, &signature, "foreign reference", &tree, &[&head]).unwrap();
+    let incoming = repo.repo.find_commit(incoming).unwrap();
+    let error = repo.prepare_pull(repo.config().unwrap(), incoming, &Auth::default()).err().unwrap();
+    assert!(error.to_string().contains("不属于该文档"));
+    assert_eq!(repo.head_oid(), head.id());
 }
 
 #[test]
@@ -470,14 +508,15 @@ fn local_push_clone_pull_and_divergence_keep_documents_and_resources_safe() {
     let server = Library::new(); Repository::init_bare(&server.0).unwrap();
     let first = Library::new(); let mut a = first.store(); a.enable_git().unwrap();
     let id = a.create_from(&doc("Original")).unwrap();
-    std::fs::create_dir_all(first.0.join("Images/remote")).unwrap();
+    std::fs::create_dir_all(first.0.join(".quiet/remote-images")).unwrap();
+    std::fs::create_dir_all(first.0.join("Images")).unwrap();
     std::fs::create_dir_all(first.0.join("Files")).unwrap();
     std::fs::create_dir_all(first.0.join(".quiet/thumbs")).unwrap();
     std::fs::write(first.0.join("Images/test.png"), b"original image").unwrap();
-    std::fs::write(first.0.join("Images/remote/fetch.part"), b"partial download").unwrap();
+    std::fs::write(first.0.join(".quiet/remote-images/fetch.part"), b"partial download").unwrap();
     std::fs::write(first.0.join("Files/report.pdf"), b"attachment").unwrap();
     std::fs::write(first.0.join(".quiet/thumbs/local.png"), b"thumbnail").unwrap();
-    let drawing = Store::save_drawing(&first.0, b"drawing source", 400, 200).unwrap();
+    let drawing = Store::save_drawing(&first.0, &id, b"drawing source", 400, 200).unwrap();
     assert!(drawing.source.starts_with("Drawings/"));
     configure(&first.git(), &server.0); first.git().commit("initial").unwrap(); first.git().push(&Auth::default()).unwrap();
     let second = Library::new(); LibraryRepo::clone_into(server.0.to_str().unwrap(), &second.0, &Auth::default()).unwrap();
@@ -487,7 +526,7 @@ fn local_push_clone_pull_and_divergence_keep_documents_and_resources_safe() {
     assert_eq!(std::fs::read(second.0.join("Images/test.png")).unwrap(), b"original image");
     assert_eq!(std::fs::read(second.0.join("Files/report.pdf")).unwrap(), b"attachment");
     assert_eq!(std::fs::read(second.0.join(&drawing.source)).unwrap(), b"drawing source");
-    assert!(!second.0.join("Images/remote/fetch.part").exists());
+    assert!(!second.0.join(".quiet/remote-images/fetch.part").exists());
     assert!(!second.0.join(".quiet/thumbs").exists());
     assert!(second.git().status().unwrap().changes.is_empty());
     let attachment = second.0.join("Files/report.pdf");
@@ -725,18 +764,22 @@ fn historical_images_and_markdown_titles_are_independent_of_current_files() {
     assert_eq!(std::fs::read(lib.0.join(source)).unwrap(), b"old picture");
     assert_eq!(std::fs::read(lib.0.join("Images/image.png")).unwrap(), b"current picture");
     let restored = store.restore_version(&id, &version.name).unwrap();
-    assert!(restored.asset_sources()[0].starts_with("Images/"));
+    assert!(restored.asset_sources()[0].starts_with(&format!("Images/{id}/")));
     assert_eq!(std::fs::read(lib.0.join(&restored.asset_sources()[0])).unwrap(), b"old picture");
     assert_eq!(std::fs::read(lib.0.join("Images/image.png")).unwrap(), b"current picture");
     let copy = store.version_copy_document(&id, &version.name).unwrap();
-    assert!(copy.asset_sources()[0].starts_with("Images/"));
+    let copy = store.create_markdown(&copy, "").unwrap();
+    let source = &store.load(&copy).unwrap().asset_sources()[0];
+    assert!(Path::new(source).starts_with(lib.0.join("Images").join(copy)));
+    assert_eq!(std::fs::read(source).unwrap(), b"old picture");
 }
 
 #[test]
 fn drawing_history_reads_assets_without_materializing_previews() {
     use crate::model::{Block, BlockKind};
     let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
-    let mut drawing = Store::save_drawing(&lib.0, b"first drawing", 400, 200).unwrap();
+    let id = store.create_from(&doc("Drawing history")).unwrap();
+    let mut drawing = Store::save_drawing(&lib.0, &id, b"first drawing", 400, 200).unwrap();
     assert!(drawing.preview.is_empty());
     assert_eq!(std::fs::read_dir(lib.0.join("Drawings")).unwrap().count(), 1);
     // Older notes can carry an existing PNG. A read-only history view uses
@@ -746,14 +789,14 @@ fn drawing_history_reads_assets_without_materializing_previews() {
     std::fs::write(lib.0.join(&drawing.preview), b"first preview").unwrap();
     let mut document = doc("Drawing history");
     document.blocks = vec![Block::new(BlockKind::Drawing(drawing.clone()), RichText::default())];
-    let id = store.create_from(&document).unwrap();
+    store.save(&id, &document).unwrap();
     let repo = lib.git(); configure(&repo, &Library::new().0);
     let old = repo.commit("legacy drawing").unwrap().unwrap();
 
     let previous = Pointer::of(b"first drawing");
-    let next = Store::update_drawing(&lib.0, &drawing.source, &previous, b"second drawing", 200, 400).unwrap();
+    let next = Store::update_drawing(&lib.0, &id, &drawing.source, &previous, b"second drawing", 200, 400).unwrap();
     assert_eq!(next.source, drawing.source);
-    assert!(Store::update_drawing(&lib.0, &drawing.source, &previous, b"stale drawing", 200, 400).is_err());
+    assert!(Store::update_drawing(&lib.0, &id, &drawing.source, &previous, b"stale drawing", 200, 400).is_err());
     document.blocks[0].kind = BlockKind::Drawing(next.clone());
     store.save(&id, &document).unwrap();
     let head = repo.commit("drawing with source only").unwrap().unwrap();
@@ -773,7 +816,7 @@ fn drawing_history_reads_assets_without_materializing_previews() {
     assert_eq!(crate::store::read_drawing_asset(&lib.0, &new_draw.source, 1024).unwrap(), b"second drawing");
     assert!(!lib.0.join(".quiet/git-preview").exists());
     let final_source = b"third drawing";
-    let latest = Store::update_drawing(&lib.0, &drawing.source, &Pointer::of(b"second drawing"), final_source, 200, 400).unwrap();
+    let latest = Store::update_drawing(&lib.0, &id, &drawing.source, &Pointer::of(b"second drawing"), final_source, 200, 400).unwrap();
     assert_eq!(latest, next);
     let latest_commit = repo.commit("drawing source changed without editing the note").unwrap().unwrap();
     assert_eq!(repo.revision(&latest_commit, &id).unwrap(), xml);
@@ -782,7 +825,7 @@ fn drawing_history_reads_assets_without_materializing_previews() {
     let BlockKind::Drawing(latest_draw) = &historical.blocks[0].kind else { panic!("expected a drawing") };
     assert_eq!(crate::store::read_drawing_asset(&lib.0, &latest_draw.source, 1024).unwrap(), final_source);
     assert_eq!(std::fs::read_dir(lib.0.join("Drawings")).unwrap().count(), 1);
-    assert_eq!(std::fs::read_dir(lib.0.join("Images")).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(lib.0.join("Images").join(&id)).unwrap().count(), 1);
     let copy = store.version_copy_document(&id, &format!("git:0-{old}")).unwrap();
     let BlockKind::Drawing(copy_draw) = &copy.blocks[0].kind else { panic!("expected a drawing") };
     assert_ne!(copy_draw.source, drawing.source);
@@ -1154,8 +1197,10 @@ fn trash_is_committed_synced_and_restored_with_original_bytes_and_folders() {
     let first = Library::new(); let mut a = first.store(); a.enable_git().unwrap();
     let folder = a.create_from_in(&doc("Folder"), None).unwrap(); let nested = a.create_from_in(&doc("Nested"), Some(&folder)).unwrap();
     let xml = a.create_from_in(&doc("XML"), Some(&nested)).unwrap();
-    let md = a.create_markdown_in(&doc("Markdown"), "# Markdown\n\n![image](../Images/test.png)\n", Some(&nested)).unwrap();
-    std::fs::create_dir_all(first.0.join("Images")).unwrap(); std::fs::write(first.0.join("Images/test.png"), b"keep image").unwrap();
+    let md = uuid::Uuid::new_v4().to_string();
+    let image = crate::store::write_image(&first.0, &md, "test.png", b"keep image").unwrap();
+    let note = crate::markdown::parse_file(&format!("# Markdown\n\n![image](../{image})\n"), "Markdown", Some(&first.0.join(NOTES)));
+    a.create_markdown_with_id(&md, &note, "", Some(&nested), None).unwrap();
     let bodies: Vec<_> = [(&xml, "xml"), (&md, "md")].into_iter().map(|(id, ext)| (id.clone(), ext, std::fs::read(a.file_path(id).unwrap()).unwrap())).collect();
     configure(&first.git(), &server.0); first.git().commit("initial").unwrap(); first.git().push(&Auth::default()).unwrap();
     let second = Library::new(); LibraryRepo::clone_into(server.0.to_str().unwrap(), &second.0, &Auth::default()).unwrap();
@@ -1181,54 +1226,12 @@ fn trash_is_committed_synced_and_restored_with_original_bytes_and_folders() {
     assert!(!b.restore(&folder).unwrap()); assert!(b.list_trash().is_empty());
     for (id, ext, bytes) in &bodies { assert_eq!(std::fs::read(second.0.join(format!("Notes/{id}.{ext}"))).unwrap(), *bytes); }
     assert_eq!(b.list().iter().find(|e| e.id == xml).unwrap().meta.parent.as_deref(), Some(nested.as_str()));
-    assert_eq!(std::fs::read(second.0.join("Images/test.png")).unwrap(), b"keep image");
+    assert_eq!(std::fs::read(second.0.join(image)).unwrap(), b"keep image");
     configure(&second.git(), &server.0); second.git().commit("restore").unwrap(); second.git().push(&Auth::default()).unwrap();
     assert!(a.git_pull(&Auth::default()).unwrap()); assert!(a.list_trash().is_empty());
     for (id, _, bytes) in bodies { assert_eq!(std::fs::read(a.file_path(&id).unwrap()).unwrap(), bytes); }
 }
 
-
-#[test]
-fn cloning_v2_preserves_history_and_a_clean_upgrade_can_fast_forward() {
-    let server = Library::new(); let bare = Repository::init_bare(&server.0).unwrap();
-    bare.set_head("refs/heads/main").unwrap();
-    let source = Library::new(); let mut store = source.store(); store.enable_git().unwrap();
-    let id = store.create_from(&doc("Original")).unwrap();
-    let parent = uuid::Uuid::new_v4().to_string();
-    let repo = source.git(); configure(&repo, &server.0);
-    let auth = Auth::default();
-    repo.commit("initial").unwrap(); repo.push(&auth).unwrap();
-    let current = bare.head().unwrap().peel_to_commit().unwrap();
-    let v2 = serde_json::json!({
-        "version": 2, "folders": [{"id": parent, "name": "Parent"}],
-        "notes": [{"id": id, "title": "Original", "filename": format!("{id}.xml"), "folderId": parent}]
-    });
-    let old = {
-        let current_tree = current.tree().unwrap();
-        let mut builder = bare.treebuilder(Some(&current_tree)).unwrap();
-        builder.insert(MANIFEST, bare.blob(&serde_json::to_vec(&v2).unwrap()).unwrap(), 0o100644).unwrap();
-        let tree = bare.find_tree(builder.write().unwrap()).unwrap();
-        let author = Signature::now("Test", "test@example.invalid").unwrap();
-        bare.commit(Some("refs/heads/main"), &author, &author, "version 2", &tree, &[&current]).unwrap()
-    };
-    let first = Library::new();
-    let cloned = LibraryRepo::clone_into(server.0.to_str().unwrap(), &first.0, &auth).unwrap();
-    assert!(cloned.revision(&old.to_string(), &id).unwrap().contains("Original"));
-    assert_eq!(first.store().load(&parent).unwrap().title.text, "Parent");
-    let second = Library::new();
-    let peer = LibraryRepo::clone_into(server.0.to_str().unwrap(), &second.0, &auth).unwrap();
-    let mut other = second.store();
-    let path = other.file_path(&parent).unwrap();
-    let generated = std::fs::read(&path).unwrap();
-    configure(&cloned, &server.0);
-    cloned.commit("upgrade").unwrap(); cloned.push(&auth).unwrap();
-    std::fs::write(&path, "<title>Parent</title>\n<p>Local edit</p>\n").unwrap();
-    assert!(peer.pull(&auth).is_err());
-    std::fs::write(&path, &generated).unwrap();
-    assert!(other.git_pull(&auth).unwrap());
-    assert_eq!(std::fs::read(&path).unwrap(), generated);
-    assert_eq!(other.list().into_iter().find(|e| e.id == id).unwrap().meta.parent, Some(parent));
-}
 
 #[test]
 fn clone_and_pull_refuse_unsupported_manifests_and_history_skips_them() {
@@ -1248,7 +1251,7 @@ fn clone_and_pull_refuse_unsupported_manifests_and_history_skips_them() {
     let current = parent.tree().unwrap();
     let mut manifest = Manifest::parse(&original).unwrap();
     let author = Signature::now("Test", "test@example.invalid").unwrap();
-    for version in [1, crate::manifest::VERSION + 1] {
+    for version in [1, 2, 3, crate::manifest::VERSION + 1] {
         manifest.version = version;
         let metadata = bare.blob(&serde_json::to_vec(&manifest).unwrap()).unwrap();
         let mut root = bare.treebuilder(Some(&current)).unwrap();
@@ -1272,66 +1275,27 @@ fn clone_and_pull_refuse_unsupported_manifests_and_history_skips_them() {
 }
 
 #[test]
-fn library_commits_stop_tracking_internal_metadata() {
+fn a_v4_worktree_can_commit_on_top_of_pre_v4_git_history() {
     let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
-    let id = store.create_from(&doc("Original")).unwrap();
-    let repo = lib.git(); let remote = Library::new();
-    let bare = Repository::init_bare(&remote.0).unwrap(); configure(&repo, &remote.0);
-    bare.set_head("refs/heads/main").unwrap();
+    let id = store.create_from(&doc("Current format")).unwrap();
+    let server = Library::new(); Repository::init_bare(&server.0).unwrap();
+    let repo = lib.git(); configure(&repo, &server.0);
     repo.commit("initial").unwrap();
-
-    // Simulate the tracked file and ignore rule from an older checkout.
-    let old_path = ".quiet/format.json";
-    let old_blob = repo.repo.blob(b"{\"format\":11}").unwrap();
+    let head = repo.repo.head().unwrap().peel_to_commit().unwrap();
+    let tree = head.tree().unwrap();
+    let mut manifest = Manifest::parse(&std::fs::read(lib.0.join(MANIFEST)).unwrap()).unwrap();
+    manifest.version = 3;
+    let mut builder = repo.repo.treebuilder(Some(&tree)).unwrap();
+    builder.insert(MANIFEST, repo.repo.blob(&serde_json::to_vec_pretty(&manifest).unwrap()).unwrap(), 0o100644).unwrap();
+    let previous = repo.repo.find_tree(builder.write().unwrap()).unwrap();
     let author = Signature::now("Test", "test@example.invalid").unwrap();
-    let parent = repo.repo.head().unwrap().peel_to_commit().unwrap();
-    let current = parent.tree().unwrap();
-    let mut hidden = repo.repo.treebuilder(None).unwrap();
-    hidden.insert("format.json", old_blob, 0o100644).unwrap();
-    let old_rules = b".quiet/*\n!.quiet/format.json\n/private.txt\n";
-    let mut root = repo.repo.treebuilder(Some(&current)).unwrap();
-    root.insert(".quiet", hidden.write().unwrap(), 0o040000).unwrap();
-    root.insert(".gitignore", repo.repo.blob(old_rules).unwrap(), 0o100644).unwrap();
-    let tree = repo.repo.find_tree(root.write().unwrap()).unwrap();
-    repo.repo.commit(Some("HEAD"), &author, &author, "tracked internal file", &tree, &[&parent]).unwrap();
-    let mut index = repo.repo.index().unwrap(); index.read_tree(&tree).unwrap(); index.write().unwrap();
-    std::fs::write(lib.0.join(old_path), b"{\"format\":11}").unwrap();
-    std::fs::write(lib.0.join(".gitignore"), old_rules).unwrap();
+    let old = repo.repo.commit(Some("HEAD"), &author, &author, "pre-v4", &previous, &[&head]).unwrap();
+    let mut index = repo.repo.index().unwrap(); index.read_tree(&previous).unwrap(); index.write().unwrap();
 
-    // Keep a second checkout on the old commit while the first removes it.
-    repo.repo.find_remote("origin").unwrap().push(&["refs/heads/main:refs/heads/main"], None).unwrap();
-    // Match Quiet.md's byte-for-byte checkout even when Git enables autocrlf.
-    let peer = Library::new(); let mut checkout = git2::build::CheckoutBuilder::new();
-    checkout.disable_filters(true);
-    git2::build::RepoBuilder::new().with_checkout(checkout).clone(remote.0.to_str().unwrap(), &peer.0).unwrap();
-    let mut peer_store = Store::open_library_at(peer.0.clone()).unwrap();
-    assert!(peer_store.warnings.is_empty());
-
-    let mut store = Store::open_library_at(lib.0.clone()).unwrap();
-    assert!(store.warnings.is_empty());
-    let ignore = std::fs::read_to_string(lib.0.join(".gitignore")).unwrap();
-    assert!(ignore.contains(".quiet/\n") && ignore.contains("/private.txt\n") && !ignore.contains("format.json"));
-    assert!(repo.discard(old_path).is_err());
-    let mut changed = doc("Changed"); changed.blocks.push(crate::model::Block::text("New content"));
-    store.save(&id, &changed).unwrap();
-    repo.stage(".gitignore").unwrap();
-    repo.stage(MANIFEST).unwrap();
-    repo.stage(&format!("Notes/{id}.xml")).unwrap();
-    let commit = repo.commit_staged("remove tracked internal file").unwrap().unwrap();
-    let head = repo.repo.head().unwrap().peel_to_tree().unwrap();
-    assert!(head.get_path(Path::new(old_path)).is_err());
-    assert!(repo.repo.index().unwrap().get_path(Path::new(old_path), 0).is_none());
-    assert!(repo.repo.status_should_ignore(Path::new(old_path)).unwrap());
-    assert_eq!(std::fs::read(lib.0.join(old_path)).unwrap(), b"{\"format\":11}");
-    assert!(repo.status().unwrap().changes.is_empty());
-
-    let auth = Auth::default(); repo.push(&auth).unwrap();
-    assert!(peer_store.git_pull(&auth).unwrap());
-    assert_eq!(peer.git().status().unwrap().head.as_deref(), Some(commit.as_str()));
-    assert!(peer.git().status().unwrap().changes.is_empty());
-    assert_eq!(std::fs::read(peer.0.join(old_path)).unwrap(), b"{\"format\":11}");
-    let target = Library::new();
-    let clone = LibraryRepo::clone_into(remote.0.to_str().unwrap(), &target.0, &auth).unwrap();
-    assert!(!target.0.join(old_path).exists());
-    assert!(clone.revision(&commit, &id).unwrap().contains("New content"));
+    let commit = store.git_commit("publish v4 worktree").unwrap().unwrap();
+    assert!(repo.revision(&old.to_string(), &id).is_err());
+    assert!(repo.revision(&commit, &id).unwrap().contains("Current format"));
+    repo.push(&Auth::default()).unwrap();
+    let cloned = Library::new(); LibraryRepo::clone_into(server.0.to_str().unwrap(), &cloned.0, &Auth::default()).unwrap();
+    assert_eq!(cloned.store().load(&id).unwrap().title.text, "Current format");
 }

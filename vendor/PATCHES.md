@@ -18,6 +18,7 @@ diff -ru $R/block-0.1.6/src vendor/block/src
 - `interactive.rs`、`window.rs`、AppKit 和 Wayland 事件转换：派发原生触控板捏合的增量缩放事件，普通滚轮维持原行为。
 - GPUI 文件拖放提交事件携带释放时的修饰键，用于 Shift 拖入图源时插入元素。macOS、Windows、X11 和 Wayland 的拖放入口都提供修饰键。
 - `platform/windows/events.rs`: `VK_PROCESSKEY` 始终交给 IME，不在组合结束后重新派发成编辑快捷键，避免小狼毫退格、回车被处理两次。
+- `platform/windows/platform.rs`：定位单个文件时，向 `SHOpenFolderAndSelectItems` 传入文件的绝对 PIDL 及空子项列表，调用后释放 PIDL。
 - `Cargo.toml`：将 `stacksafe` 升到 1.0.2 以上的 1.x，移除触发 Rust 未来兼容性警告的间接依赖 `proc-macro-error2`。
 
 | # | 文件 | 改动 | 用途 |

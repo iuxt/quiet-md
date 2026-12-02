@@ -65,15 +65,15 @@ XML 文章默认保留标题、列表、引用、表格和行内样式进行正�
 
 克隆和拉取校验 `quiet.json` 的清单版本及远端文件路径。拉取按工作区与目标版本的文件差异更新，LFS 资源从缓存分块校验并写入。
 
-初始化会写入 `.gitattributes` 和 `.gitignore`，首次提交仍由用户发起。提交包含 `quiet.json`、活动与回收站正文、`Images/`、`Files/` 和 `Drawings/` 中的资源。克隆版本 2 的文档库时会自动升级工作区，提交并推送升级后的清单和新增正文，即可在支持版本 3 的设备上继续同步。仅有自动升级改动的工作区可以直接拉取这次升级提交。
+初始化会写入 `.gitattributes` 和 `.gitignore`，首次提交仍由用户发起。提交包含 `quiet.json`、活动与回收站正文、`Images/`、`Files/` 和 `Drawings/` 中的资源。克隆和拉取只接受版本 4 的文档库。应用内的 Git 版本历史显示版本 4 的提交。
 
 ```text
 Quiet.md/
-├── quiet.json                 version: 3，notes / trash
+├── quiet.json                 version: 4，notes / trash
 ├── Notes/<uuid>.xml|md        固定正文路径
-├── Images/                    图片和封面
-├── Files/                     文件附件
-├── Drawings/                  画板源文件
+├── Images/<UUID>/             图片和封面
+├── Files/<UUID>/              文件附件
+├── Drawings/<UUID>/           画板源文件
 ├── .gitattributes             上述三个目录的 Git LFS 规则
 ├── .gitignore
 ├── .git/lfs/objects/          SHA-256 对象缓存

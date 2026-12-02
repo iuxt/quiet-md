@@ -55,7 +55,7 @@ python3 tools/harness/compare.py tools/harness/examples/menus.txt <旧版二进�
 
 `python3 tools/harness/tabs.py` 在临时文档库验证新标签页的最近编辑列表、从侧栏打开、快捷键、滚动位置与撤销、文档去重、跨窗口更新、保存冲突与关闭标签。
 
-`python3 tools/harness/nested_documents.py` 用临时文档库验证旧文件夹迁移、父文档正文编辑、侧栏拖动、新建子文档及整组删除和恢复，并检查原正文、UUID 文件名和初始化后的 Git 分支。
+`python3 tools/harness/nested_documents.py` 用临时文档库验证父文档正文编辑、侧栏拖动、新建子文档及整组删除和恢复，并检查原正文、UUID 文件名和初始化后的 Git 分支。
 
 每行一条命令；`#` 开头的是注释。完整说明见 `src/devtools.rs` 顶部。
 

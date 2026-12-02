@@ -75,10 +75,11 @@ pub(crate) fn import_markdown(store: &mut crate::store::Store, path: &Path, root
     anyhow::ensure!(!crate::markdown::is_excalidraw_path(path) && !crate::markdown::is_obsidian_drawing(text), "请在文档中嵌入 Excalidraw 画板");
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().trim().to_string();
     let mut doc = crate::markdown::parse_file(text, &stem, path.parent());
+    let id = uuid::Uuid::new_v4().to_string();
     let mut drawings = std::collections::HashMap::new();
     let mut import = |path: &Path| drawings.entry(path.to_path_buf()).or_insert_with(|| {
         let (source, w, h) = crate::editor::drawing_scene::prepare_import(path).ok()?;
-        store.save_imported_drawing(&source, w, h).ok()
+        crate::store::Store::save_drawing(store.library_root(), &id, &source, w, h).ok()
     }).clone();
     fn localize(blocks: &mut [Block], import: &mut impl FnMut(&Path) -> Option<crate::model::Drawing>) {
         for block in blocks {
@@ -93,9 +94,9 @@ pub(crate) fn import_markdown(store: &mut crate::store::Store, path: &Path, root
     }
     localize(&mut doc.blocks, &mut import);
     if let Some(dir) = path.parent() { crate::markdown::wiki_assets(&mut doc.blocks, dir, root, import); }
-    crate::editor::image::localize_pasted_images(&mut doc.blocks);
     if doc.blocks.is_empty() { doc.blocks.push(Block::text("")); }
-    store.create_markdown_in(&doc, crate::markdown::front_matter(text).0, parent)
+    store.create_markdown_with_id(&id, &doc, crate::markdown::front_matter(text).0, parent, path.parent())?;
+    Ok(id)
 }
 
 /// One scanned directory as a document under `parent`; its id. Needs no
@@ -270,7 +271,6 @@ pub fn markdown_document(path: &Path) -> std::io::Result<Document> {
         resolve_images(&mut blocks, dir);
         crate::markdown::wiki_images(&mut blocks, dir, None);
     }
-    crate::editor::image::localize_pasted_images(&mut blocks);
     if blocks.is_empty() {
         blocks.push(Block::text(""));
     }
@@ -822,7 +822,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("quiet-drawing-export-{}", uuid::Uuid::new_v4()));
         let root = tmp.join("library");
         let scene = br##"{"type":"excalidraw","version":2,"elements":[],"appState":{"viewBackgroundColor":"#1a2b3c"}}"##;
-        let drawing = crate::store::Store::save_drawing(&root, scene, 240, 240).unwrap();
+        let drawing = crate::store::Store::save_drawing(&root, &uuid::Uuid::new_v4().to_string(), scene, 240, 240).unwrap();
         let stem = std::path::Path::new(&drawing.source).file_stem().unwrap().to_str().unwrap();
         let mut doc = Document { title: RichText::plain("Drawing"), ..Default::default() };
         doc.blocks = vec![Block::new(BlockKind::Drawing(drawing.clone()), RichText::default())];
@@ -875,13 +875,12 @@ mod tests {
         std::fs::write(&path, format!("{front}![Chart](diagram%20with%20spaces.png)\n\n![Again](diagram%20with%20spaces.png)\n")).unwrap();
         let mut store = crate::store::Store::open_at(root.clone()).unwrap();
         let id = store.open_local(&path).unwrap();
-        let mut doc = store.load(&id).unwrap();
-        crate::editor::image::copy_local_markdown_images(&root, &mut doc.blocks).unwrap();
+        let doc = store.load(&id).unwrap();
         let copy = store.create_markdown(&doc, &store.front_matter_of(&id)).unwrap();
         let written = std::fs::read_to_string(store.file_path(&copy).unwrap()).unwrap();
         assert!(written.starts_with(front));
         assert_eq!(written.matches("../Images/").count(), 2);
-        let images: Vec<_> = std::fs::read_dir(root.join("Images")).unwrap().collect();
+        let images: Vec<_> = std::fs::read_dir(root.join("Images").join(&copy)).unwrap().collect();
         assert_eq!(images.len(), 1);
         assert_eq!(std::fs::read(images[0].as_ref().unwrap().path()).unwrap(), std::fs::read(&picture).unwrap());
         std::fs::rename(external, tmp.path().join("moved")).unwrap();

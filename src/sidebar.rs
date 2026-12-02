@@ -14,7 +14,7 @@ use gpui::{prelude::FluentBuilder, *};
 const ROW_MENU_W: f32 = 180.;
 const ROW_ITEM: f32 = crate::ui::MENU_ROW_H;
 const ROW_DIVIDER: f32 = 11.;
-const ROW_ITEMS: usize = 10;
+const ROW_ITEMS: usize = 11;
 const ROW_DIVIDERS: usize = 2;
 const DOWNLOAD_INDEX: usize = 6;
 const DIVIDERS_BEFORE_DOWNLOAD: usize = 1;
@@ -27,7 +27,7 @@ const fn row_sub_top(menu_top: f32) -> f32 {
     menu_top + DOWNLOAD_INDEX as f32 * ROW_ITEM + DIVIDERS_BEFORE_DOWNLOAD as f32 * ROW_DIVIDER
 }
 
-const _: () = assert!(row_menu_height(ROW_ITEMS, ROW_DIVIDERS) == 356.);
+const _: () = assert!(row_menu_height(ROW_ITEMS, ROW_DIVIDERS) == 388.);
 const _: () = assert!(row_sub_top(0.) == 203.);
 
 /// Sidebar geometry (measured from the window edge), shared by the
@@ -766,11 +766,14 @@ impl Workspace {
         let new_window = m.id.clone();
         let new_tab = m.id.clone();
         let child = m.id.clone();
+        let reveal_id = m.id.clone();
+        let reveal_label = crate::ui::reveal_file_label();
+        let menu_w = crate::ui::icon_menu_width(reveal_label, ROW_MENU_W, window);
         let sub_bounds = self.row_sub_bounds.clone();
         let menu = popover()
             .id("row-menu")
             .occlude()
-            .w(px(ROW_MENU_W))
+            .w(menu_w)
             .px(px(5.))
             .py(px(crate::ui::MENU_PAD_Y))
             .on_mouse_down_out(cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
@@ -846,6 +849,15 @@ impl Workspace {
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, window, cx| w.start_rename(&ren, window, cx))),
             )
+            .child(
+                item("rm-reveal", "folder", reveal_label)
+                    .on_hover(set_sub(false))
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        w.row_menu = None;
+                        w.reveal_document(&reveal_id, cx);
+                        cx.notify();
+                    })),
+            )
             .child(divider())
             .child(
                 item_c("rm-del", "bin", crate::settings::text("删除"), Theme::danger(), Theme::danger())
@@ -882,10 +894,10 @@ impl Workspace {
             // Level the submenu's first item with 下载.
             let top = row_sub_top(menu_top) + extra as f32 * ROW_ITEM;
             let left = match corner {
-                Corner::TopRight | Corner::BottomRight => origin.x - px(ROW_MENU_W),
+                Corner::TopRight | Corner::BottomRight => origin.x - menu_w,
                 _ => origin.x,
             };
-            let x = left + px(ROW_MENU_W + 4.);
+            let x = left + menu_w + px(4.);
             out.push(
                 deferred(
                     anchored().anchor(Corner::TopLeft).position(point(x, px(top))).snap_to_window_with_margin(px(8.)).child(

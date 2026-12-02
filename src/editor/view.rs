@@ -114,6 +114,7 @@ enum ScrollIntent { RevealCaret, PreserveViewport }
 
 pub struct Editor {
     pub core: Core,
+    pub(super) document_id: String,
     pub(crate) drawing: Option<Entity<super::drawing::DrawingEditor>>,
     pub focus: FocusHandle,
     pub cache: LayoutCache,
@@ -301,7 +302,7 @@ fn looks_like_url(q: &str) -> bool {
 }
 
 impl Editor {
-    pub fn new(core: Core, modified: u64, page_width: PageWidth, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(document_id: String, core: Core, modified: u64, page_width: PageWidth, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let link_field = cx.new(|cx| {
             let mut f = TextField::new("粘贴或输入链接", cx);
             f.tab_events = true;
@@ -389,6 +390,7 @@ impl Editor {
         let (rm, rm_subs) = super::reminder::RmUi::new(window, cx);
         subs.extend(rm_subs);
         let mut e = Editor {
+            document_id,
             core,
             drawing: None,
             focus: cx.focus_handle(),
@@ -1040,7 +1042,7 @@ impl Editor {
     }
 
     fn insert_image_bytes(&mut self, bytes: &[u8], ext: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let b = match super::image::image_block_from(bytes, ext) {
+        let b = match super::image::image_block_from(&self.document_id, bytes, ext) {
             Ok(b) => b,
             Err(msg) => return self.toast(msg, cx),
         };
@@ -1960,6 +1962,8 @@ impl Editor {
         }
         let head = self.core.sel.head.block;
         let rich_target = head != TITLE && !self.core.is_code(head);
+        let root = crate::store::Store::root_dir();
+        let prepare = |blocks: &mut [Block]| crate::store::Store::copy_pasted_assets(&root, &self.document_id, blocks, self.markdown);
         let internal = meta.and_then(|xml| docxml::parse(&xml).ok()).filter(|d| !d.blocks.is_empty());
         let html = match &fake {
             Some(f) => f.html.clone(),
@@ -1970,7 +1974,7 @@ impl Editor {
         };
         let html = html.filter(|_| !plain && rich_target).map(|h| {
             let mut b = crate::paste::html_to_blocks(&h);
-            super::image::localize_pasted_images(&mut b);
+            super::image::localize_pasted_images(&self.document_id, &mut b);
             b
         });
         // HTML that only restates the text (a lone link to it, or the text
@@ -1992,18 +1996,19 @@ impl Editor {
                 self.core.paste_text(&s);
             }
         } else if let Some(mut d) = internal {
-            if let Err(e) = crate::store::Store::copy_drawings(&crate::store::Store::root_dir(), &mut d.blocks) {
-                log::warn!("copy pasted drawing: {e:#}");
-                self.toast(crate::settings::tr("无法复制画板。", "Could not copy the drawing."), cx);
-                return;
+            match prepare(&mut d.blocks) {
+                Ok(()) => self.core.paste_blocks(d.blocks),
+                Err(e) => return self.paste_asset_error(&e, cx),
             }
-            self.core.paste_blocks(d.blocks);
-        } else if let Some(b) = html.filter(|b| !b.is_empty() && !restates(b) && !(image.is_some() && b.iter().all(|b| matches!(b.kind, BlockKind::Image { .. })))) {
-            self.core.paste_blocks(b);
+        } else if let Some(mut b) = html.filter(|b| !b.is_empty() && !restates(b) && !(image.is_some() && b.iter().all(|b| matches!(b.kind, BlockKind::Image { .. })))) {
+            match prepare(&mut b) {
+                Ok(()) => self.core.paste_blocks(b),
+                Err(e) => return self.paste_asset_error(&e, cx),
+            }
         } else if let Some(images) = image.filter(|_| rich_target) {
             let mut blocks = Vec::new();
             for img in images {
-                match super::image::clipboard_image_data(img).and_then(|(bytes, ext)| super::image::image_block_from(&bytes, ext)) {
+                match super::image::clipboard_image_data(img).and_then(|(bytes, ext)| super::image::image_block_from(&self.document_id, &bytes, ext)) {
                     Ok(b) => blocks.push(b),
                     Err(msg) => self.toast(msg, cx),
                 }
@@ -2014,14 +2019,19 @@ impl Editor {
                 blocks.push(Block::text(""));
                 self.core.paste_blocks(blocks);
             }
-        } else if let Some(s) = text.filter(|s| !s.is_empty()) {
-            self.core.paste_markdown(&s);
+        } else if let Some(s) = text.filter(|s| !s.is_empty()) && let Err(e) = self.core.paste_markdown_with(&s, prepare) {
+            return self.paste_asset_error(&e, cx);
         }
         if let Some(msg) = self.core.notice.take() {
             self.toast(msg, cx);
         }
         self.slash = None;
         self.changed(window, cx);
+    }
+
+    fn paste_asset_error(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        log::warn!("copy pasted asset: {error:#}");
+        self.toast(crate::settings::tr("无法复制文档资源。", "Could not copy the document asset."), cx);
     }
 
     fn on_undo(&mut self, _: &k::Undo, window: &mut Window, cx: &mut Context<Self>) {

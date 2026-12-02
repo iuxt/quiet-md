@@ -16,18 +16,18 @@ colors = dict(a=(170, 55, 55), b=(50, 150, 75), c=(50, 90, 180), d=(180, 145, 40
 source = work / "source"
 (source / ".quiet").mkdir(parents=True)
 (source / "Notes").mkdir()
-(source / "Images").mkdir()
+(source / f"Images/{note}").mkdir(parents=True)
 (source / ".quiet/preferences.json").write_text(json.dumps({
     "theme": "craft", "appearance": "light", "english": True, "quick_hotkey": False,
 }))
-(source / "quiet.json").write_text(json.dumps({"version": 2, "folders": [], "notes": [{
-    "id": note, "title": "Image layout", "filename": f"{note}.xml", "folderId": None,
+(source / "quiet.json").write_text(json.dumps({"version": 4, "notes": [{
+    "id": note, "title": "Image layout", "filename": f"{note}.xml", "parentId": None,
     "options": {"opened": 1},
 }], "trash": []}))
 for name, color in colors.items():
-    Image.new("RGB", (240, 120), color).save(source / f"Images/{name}.png")
+    Image.new("RGB", (240, 120), color).save(source / f"Images/{note}/{name}.png")
 body = '<title>Image layout</title>\n<p>Arrange images</p>\n'
-body += ''.join(f'<img src="Images/{name}.png" width="240" height="120" align="left"/>\n' for name in colors)
+body += ''.join(f'<img src="Images/{note}/{name}.png" width="240" height="120" align="left"/>\n' for name in colors)
 body += '<p>End</p>\n'
 (source / f"Notes/{note}.xml").write_text(body)
 
@@ -70,7 +70,7 @@ def layout(folder):
         return b.tag
 
     tree = [node(b) for b in doc if b.tag in ("img", "grid")]
-    assert sorted(b.attrib["src"] for b in doc.findall(".//img")) == [f"Images/{n}.png" for n in colors]
+    assert sorted(b.attrib["src"] for b in doc.findall(".//img")) == [f"Images/{note}/{n}.png" for n in colors]
     return tree
 
 

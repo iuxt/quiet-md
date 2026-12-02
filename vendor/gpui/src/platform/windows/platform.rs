@@ -862,20 +862,8 @@ fn open_target_in_explorer(target: &Path) -> Result<()> {
     let dir = target.parent().context("No parent folder found")?;
     let desktop = unsafe { SHGetDesktopFolder()? };
 
-    let mut dir_item = std::ptr::null_mut();
-    unsafe {
-        desktop.ParseDisplayName(
-            HWND::default(),
-            None,
-            &HSTRING::from(dir),
-            None,
-            &mut dir_item,
-            std::ptr::null_mut(),
-        )?;
-    }
-
     let mut file_item = std::ptr::null_mut();
-    unsafe {
+    let selected = unsafe {
         desktop.ParseDisplayName(
             HWND::default(),
             None,
@@ -884,10 +872,12 @@ fn open_target_in_explorer(target: &Path) -> Result<()> {
             &mut file_item,
             std::ptr::null_mut(),
         )?;
-    }
-
-    let highlight = [file_item as *const _];
-    unsafe { SHOpenFolderAndSelectItems(dir_item as _, Some(&highlight), 0) }.or_else(|err| {
+        // quiet.md: an absolute PIDL with no child list selects this one item.
+        let selected = SHOpenFolderAndSelectItems(file_item, None, 0);
+        CoTaskMemFree(Some(file_item.cast()));
+        selected
+    };
+    selected.or_else(|err| {
         if err.code().0 == ERROR_FILE_NOT_FOUND.0 as i32 {
             // On some systems, the above call mysteriously fails with "file not
             // found" even though the file is there.  In these cases, ShellExecute()

@@ -280,20 +280,17 @@ pub fn quick_look(p: &Path) {
 }
 
 /// A new attachment for `p`, copied into `Files/<uuid>/<name>`.
-fn file_block_from_path(p: &Path) -> Option<Block> {
+fn file_block_from_path(root: &Path, id: &str, p: &Path) -> Option<Block> {
     let name = p.file_name()?.to_string_lossy().to_string();
     let size = std::fs::metadata(p).ok().filter(|m| m.is_file())?.len();
-    let dir = Store::root_dir().join(crate::store::FILES).join(uuid::Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&dir).ok()?;
-    let dest = dir.join(&name);
-    std::fs::copy(p, &dest).ok()?;
+    let src = crate::store::copy_attachment(root, id, p).ok()?;
     let view = match preview_of(&name) {
         Some(Kind::Audio) => FileView::Preview,
         Some(Kind::Video) if size < VIDEO_PREVIEW_MAX => FileView::Preview,
         Some(Kind::Pdf | Kind::Word | Kind::Excel | Kind::Ppt) if size < DOC_PREVIEW_MAX => FileView::Preview,
         _ => FileView::Card,
     };
-    let f = FileBlock { src_kind: "path".into(), src: dest.to_string_lossy().to_string(), name, view };
+    let f = FileBlock { src_kind: "path".into(), src, name, view };
     Some(Block::new(BlockKind::File(f), RichText::default()))
 }
 
@@ -316,6 +313,18 @@ fn shell_btn(id: impl Into<ElementId>) -> Stateful<Div> {
         .rounded(px(ROW_RADIUS))
         .cursor_pointer()
         .hover(|s| s.bg(Theme::fill_hover_strong()))
+}
+
+fn reveal_button(id: &'static str, path: PathBuf, cx: &Context<Editor>) -> Stateful<Div> {
+    shell_btn(id).tip_above(crate::ui::reveal_file_label(), None).child(crate::ui::icon("folder", 18., Theme::icon())).on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |e, _, window, cx| {
+            cx.stop_propagation();
+            window.prevent_default();
+            e.hide_button_card(cx);
+            if !crate::ui::reveal_file(Some(&path), cx) { e.toast(crate::settings::text("文件不存在"), cx); }
+        }),
+    )
 }
 
 impl R<'_> {
@@ -748,7 +757,7 @@ impl Editor {
 
     // ---- toolbar
 
-    /// 全屏 · 下载 | 文本视图 · 卡片视图 · 预览视图 above the selected attachment.
+    /// 全屏 · 下载 · 文件定位 | 文本视图 · 卡片视图 · 预览视图 above the selected attachment.
     pub(super) fn file_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.active_file(self.focus.is_focused(window))?;
         if self.read_only || self.menu.is_some() || self.slash.is_some() || self.dragging || self.block_drag.is_some() {
@@ -789,15 +798,20 @@ impl Editor {
             w += 24.;
             n += 1;
         }
+        bar = bar.child(shell_btn("ftb-download").tip_above(crate::settings::text("下载"), None).child(icon("download", 18., Theme::icon())).on_mouse_down(
+            MouseButton::Left,
+            act(|e, id, _, cx| {
+                if let Some(BlockKind::File(f)) = e.core.kind_of(id).cloned() {
+                    e.download_file(&f, cx);
+                }
+            }),
+        ));
+        if let Some(p) = path {
+            bar = bar.child(reveal_button("ftb-reveal", p, cx));
+            w += 24.;
+            n += 1;
+        }
         bar = bar
-            .child(shell_btn("ftb-download").tip_above(crate::settings::text("下载"), None).child(icon("download", 18., Theme::icon())).on_mouse_down(
-                MouseButton::Left,
-                act(|e, id, _, cx| {
-                    if let Some(BlockKind::File(f)) = e.core.kind_of(id).cloned() {
-                        e.download_file(&f, cx);
-                    }
-                }),
-            ))
             .child(sep())
             .child(shell_btn("ftb-text").tip_above(crate::settings::text("文本视图"), None).child(icon("view-text", 18., Theme::icon())).on_mouse_down(
                 MouseButton::Left,
@@ -849,12 +863,13 @@ impl Editor {
         Some(at(self.rel(point(px(x), px(y))), Corner::TopLeft, el))
     }
 
-    /// The hover card of an inline attachment: 下载 | 文本视图 · 卡片视图 ·
+    /// The hover card of an inline attachment: 下载 · 文件定位 | 文本视图 · 卡片视图 ·
     /// 预览视图, centred 4px above it.
     pub(super) fn file_card(&self, p: Pos, f: &FileBlock, cx: &mut Context<Self>) -> Option<AnyElement> {
         let r = self.probed(Probe::Button(p))?;
         let preview = previewable(&f.name);
-        let n = if preview { 4 } else { 3 };
+        let path = local_path(f);
+        let n = 3 + usize::from(preview) + usize::from(path.is_some());
         let w = 2. + 16. + n as f32 * 24. + 1. + n as f32 * 8.;
         let file = f.clone();
         let sep = div().w(px(1.)).h(px(18.)).bg(Theme::line_divider());
@@ -873,6 +888,7 @@ impl Editor {
                     e.download_file(&file, cx);
                 }),
             ))
+            .children(path.map(|p| reveal_button("fcard-reveal", p, cx)))
             .child(sep)
             .child(shell_btn("fcard-text").bg(Theme::fill_turninto_active()).tip_above(crate::settings::text("文本视图"), None).child(icon("view-text", 18., Theme::primary())));
         let views: &[(&'static str, &'static str, &'static str, FileView)] = if preview {
@@ -931,13 +947,14 @@ impl Editor {
     pub(super) fn import_files(&mut self, paths: Vec<PathBuf>, target: Option<(BlockId, DropPlace)>, window: &mut Window, cx: &mut Context<Self>) {
         let drawing_allowed = !self.markdown && !self.read_only;
         let root = Store::root_dir();
+        let id = self.document_id.clone();
         let task = cx.background_executor().spawn(async move {
             let mut needs_docxml = false;
             let blocks = paths.iter().map(|p| {
-                if !crate::markdown::is_drawing_file(p) { return file_block_from_path(p); }
+                if !crate::markdown::is_drawing_file(p) { return file_block_from_path(&root, &id, p); }
                 if !drawing_allowed { needs_docxml = true; return None; }
                 let (source, w, h) = super::drawing_scene::prepare_import(p).ok()?;
-                let drawing = Store::save_drawing(&root, &source, w, h).ok()?;
+                let drawing = Store::save_drawing(&root, &id, &source, w, h).ok()?;
                 Some(Block::new(BlockKind::Drawing(drawing), RichText::default()))
             }).collect::<Vec<_>>();
             (blocks, needs_docxml)

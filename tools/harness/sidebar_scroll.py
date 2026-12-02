@@ -24,9 +24,9 @@ for pinned in (False, True):
         key = str(uuid.uuid4())
         title = f"Scroll note {i:02}" if i % 2 == 0 else f"滚动笔记 {i:02}"
         (source / f"Notes/{key}.xml").write_text(f"<title>{title}</title>\n<p>Body</p>\n")
-        notes.append({"id": key, "title": title, "filename": f"{key}.xml", "folderId": None,
+        notes.append({"id": key, "title": title, "filename": f"{key}.xml", "parentId": None,
                       "options": {"root_order": i, "pinned": pinned and i < 2}})
-    (source / "quiet.json").write_text(json.dumps({"version": 2, "folders": [], "notes": notes, "trash": []}))
+    (source / "quiet.json").write_text(json.dumps({"version": 4, "notes": notes, "trash": []}))
     # Small steps repeatedly cross row boundaries; large steps exercise stale bounds.
     deltas = [8] * 12 + [180, -180] + [-8] * 12
     steps = ["resize 1200 700", "wait 1600", "click 100 67", "move 1100 650", "wait 300", "shot initial"]

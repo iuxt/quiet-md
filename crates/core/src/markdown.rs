@@ -131,7 +131,7 @@ impl<'a> Writer<'a> {
     }
 
     fn block(&mut self, b: &Block, seq: u32) -> String {
-        let text = inline(&b.text, &mut |f| self.file_link(f));
+        let text = inline(&b.text, self);
         let nested = |w: &mut Self, head: String| -> String {
             if b.children.is_empty() {
                 return head;
@@ -166,7 +166,7 @@ impl<'a> Writer<'a> {
                 }
                 None => String::new(),
             },
-            BlockKind::Table(t) => table(t, &mut |f| self.file_link(f)),
+            BlockKind::Table(t) => table(t, self),
             BlockKind::Grid | BlockKind::Column { .. } => self.blocks(&b.children),
             // An add-on block: Markdown has nothing for it.
             BlockKind::Countdown(_) => String::new(),
@@ -183,11 +183,21 @@ impl<'a> Writer<'a> {
 
     fn file_link(&mut self, file: &FileBlock) -> Option<String> {
         if self.opts.in_place {
-            return (!file.src.is_empty()).then(|| link_target(&self.keep(&file.src, false)));
+            return (!file.src.is_empty()).then(|| asset_link_target(&self.keep(&file.src, false)));
         }
         let dir = self.opts.assets.filter(|_| file.src_kind == "path")?;
         let link = self.image(&file.src, dir);
         (!link.is_empty()).then(|| link.replace(' ', "%20").replace(')', "%29").replace('(', "%28"))
+    }
+
+    fn text_link(&mut self, link: &str) -> Option<String> {
+        if crate::paste::link_ok(link) { return Some(link.to_string()); }
+        crate::store::markdown_asset_dir(link)?;
+        let target = link.split(['#', '?']).next().unwrap_or_default();
+        let path = percent_decode(target);
+        let path = crate::store::relative_asset_path(&path).unwrap_or(path);
+        let stored = if self.opts.in_place { self.keep(&path, false) } else { self.image(&path, self.opts.assets?) };
+        Some(format!("{}{}", asset_link_target(&stored), &link[target.len()..]))
     }
 
     fn drawing(&mut self, d: &Drawing) -> String {
@@ -308,8 +318,12 @@ impl<'a> Writer<'a> {
 }
 
 /// A link target that survives the parser: spaces and parentheses escaped.
-fn link_target(s: &str) -> String {
+pub(crate) fn link_target(s: &str) -> String {
     s.replace(' ', "%20").replace('(', "%28").replace(')', "%29")
+}
+
+pub(crate) fn asset_link_target(s: &str) -> String {
+    link_target(&s.replace('%', "%25").replace('#', "%23").replace('?', "%3F"))
 }
 
 /// Splits off a leading YAML front matter block (`---` … `---`), kept
@@ -460,7 +474,7 @@ pub(crate) fn wiki_embeds(blocks: &mut [Block], resolve: &mut dyn FnMut(&str, Op
     }
 }
 
-fn drawing_embeds(blocks: &mut [Block]) {
+pub(crate) fn drawing_embeds(blocks: &mut [Block]) {
     for b in blocks {
         drawing_embeds(&mut b.children);
         if let BlockKind::Table(t) = &mut b.kind {
@@ -685,10 +699,10 @@ fn match_pieces(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
     out
 }
 
-fn table(t: &Table, files: &mut impl FnMut(&FileBlock) -> Option<String>) -> String {
+fn table(t: &Table, writer: &mut Writer<'_>) -> String {
     let cols = t.rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
     let mut cell = |c: &TableCell| {
-        let parts: Vec<String> = c.blocks.iter().map(|b| inline(&b.text, files)).filter(|s| !s.is_empty()).collect();
+        let parts: Vec<String> = c.blocks.iter().map(|b| inline(&b.text, writer)).filter(|s| !s.is_empty()).collect();
         parts.join("<br>").replace('|', "\\|")
     };
     let mut row = |r: &Vec<TableCell>| {
@@ -776,7 +790,7 @@ fn write_soft_breaks(out: &mut String, text: &str) {
     }
 }
 
-fn inline(t: &RichText, files: &mut impl FnMut(&FileBlock) -> Option<String>) -> String {
+fn inline(t: &RichText, writer: &mut Writer<'_>) -> String {
     // Merge runs that only differ in marks Markdown can't express (colors).
     let mut runs: Vec<(Md, String)> = vec![];
     for (r, m) in t.spans() {
@@ -797,14 +811,14 @@ fn inline(t: &RichText, files: &mut impl FnMut(&FileBlock) -> Option<String>) ->
                 None => t.text[r].to_string(),
             },
         };
-        let file_link = m.inline.as_ref().and_then(|obj| match &obj.kind { InlineKind::File(f) => files(f), _ => None });
+        let file_link = m.inline.as_ref().and_then(|obj| match &obj.kind { InlineKind::File(f) => writer.file_link(f), _ => None });
         let md = Md {
             bold: m.bold,
             italic: m.italic,
             strike: m.strike,
             underline: m.underline,
             code: m.code,
-            link: file_link.or_else(|| m.link.clone().filter(|url| crate::paste::link_ok(url))),
+            link: file_link.or_else(|| m.link.as_deref().and_then(|link| writer.text_link(link))),
             math: m.inline.as_ref().and_then(Inline::equation).is_some(),
         };
         match runs.last_mut() {
@@ -1110,7 +1124,7 @@ mod tests {
     fn exports_tables() {
         let cell = |s: &str| TableCell { blocks: vec![Block::text(s)], ..TableCell::empty() };
         let t = Table { col_widths: vec![], header_rows: 1, header_col: false, rows: vec![vec![cell("a"), cell("b|c")], vec![cell("1")]] };
-        assert_eq!(table(&t, &mut |_| None), "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
+        assert_eq!(table(&t, &mut Writer::new(&Options::default())), "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
         // Column alignment reads back from the delimiter row.
         let src = "| a | b | c |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |";
         let doc = parse_file(src, "t", None);

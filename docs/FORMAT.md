@@ -1,6 +1,6 @@
 # 存储格式
 
-文档库版本由根目录 `quiet.json` 的 `version` 字段记录，当前为 3。文档层级和标题由根目录 `quiet.json` 管理；所有正文集中在 `Notes/<UUID>.xml` 或 `Notes/<UUID>.md`。文档存储布局独立于 Git。详见 [GIT.md](GIT.md)。
+文档库版本由根目录 `quiet.json` 的 `version` 字段记录，当前为 4。文档层级和标题由根目录 `quiet.json` 管理；所有正文集中在 `Notes/<UUID>.xml` 或 `Notes/<UUID>.md`。文档存储布局独立于 Git。详见 [GIT.md](GIT.md)。
 
 ## 文档库目录
 
@@ -12,12 +12,11 @@ Quiet.md/
 ├── Notes/
 │   ├── <uuid-1>.xml          DocxXML 正文
 │   └── <uuid-2>.md           Markdown 正文
-├── Images/                   图片和封面
-├── Files/                    文件附件
-├── Drawings/                 画板源文件（.excalidraw）
+├── Images/<UUID>/            对应文档的本地图片和封面
+├── Files/<UUID>/             对应文档的文件附件
+├── Drawings/<UUID>/          对应文档的 Excalidraw 图源
 └── .quiet/
     ├── .lock                 跨进程写锁
-    ├── manifest-v2.json      仅从版本 2 升级的库保留
     ├── history/<id>/         本地自动快照
     ├── history-trash/<id>/   随文档进入回收站的快照
     └── preferences.json、shortcuts.json、emoji.json、themes/
@@ -31,7 +30,7 @@ Quiet.md/
 
 ```json
 {
-  "version": 3,
+  "version": 4,
   "notes": [{
     "id": "11111111-1111-4111-8111-111111111111",
     "title": "项目",
@@ -51,18 +50,20 @@ Quiet.md/
 }
 ```
 
-`createdAt` / `updatedAt` 写成 RFC 3339；读取也兼容 Unix 秒。`options` 可选，保存 `pinned`、`starred`、`order`、`root_order`、`width`、`catalogue_closed`、`reading`、`info`、`refs_hidden`，缺省值沿用 `Meta`。未知字段保留，例如 `sourcePath`。同级显示顺序由 `Meta::place()` 和顺序字段决定，JSON 数组按 ID 排序以减少 Git 差异。
+`createdAt`、`updatedAt` 和 `deletedAt` 使用 RFC 3339。`options` 可选，保存 `pinned`、`starred`、`order`、`root_order`、`width`、`catalogue_closed`、`reading`、`info`、`refs_hidden`，缺省值沿用 `Meta`。未知字段保留，例如 `sourcePath`。同级显示顺序由 `Meta::place()` 和顺序字段决定，JSON 数组按 ID 排序以减少 Git 差异。
 
 `trash` 保存删除时间 `deletedAt`、原父级 `parentId` 和分组 `rootId`。删除父文档时，所有仍在其下的文档一起进入回收站。回收站正文可以只读打开，末尾列出子文档，也可查看本地快照与 Git 历史。恢复一篇文档时，同次删除的后代一并恢复。原父级不可用时，恢复的文档放在顶层。回收站正文仍在 `Notes/`，扫描时会跳过这些文件。回收站状态及正文均受 Git 管理。
 
 清单是标题和层级的唯一来源，应与正文、资源一起备份。正文缺失时保留条目并在打开时报告错误。只扫描 `Notes/` 直属的 `.xml` / `.md`。手工放入的正文转换为 UUID 文件名并加到顶层。导入系统文件夹时，源目录转成可编辑的父文档。
 
-首次打开版本 2 的文档库时，应用先把旧清单备份到 `.quiet/manifest-v2.json`，再用原 UUID 为活动或已删除的旧文件夹创建 DocxXML 正文。原有文档的正文、标题、层级、排序以及回收站关系随库保留。版本 3 需要支持该格式的客户端。Git 历史仍可读取版本 2 的提交。
+Quiet.md 只接受版本 4 的文档库清单。文档库的打开、保存、Git 克隆和拉取使用同一版本校验。应用内的 Git 版本历史显示版本 4 的提交。
 
-### 链接与图片
+### 链接与资源
 
 - 文档链接使用相对于正文文件的路径：XML 的 `<cite type="doc" href="<uuid>.xml">`，以及 Markdown 标准链接。读入转换成运行期 ID，写出再转为路径；虚拟层级改变不影响链接。兼容旧 `doc-id`。
 - XML 的图片、附件和画板可以用相对于文档库根目录的路径（`Images/…`、`Files/…`、`Drawings/…`）；Markdown 图片相对于正文文件（`../Images/…`）。附件缩略图缓存在 `.quiet/thumbs/`。
+- 本地图片、封面、附件和 Excalidraw 图源分别写入 `Images/<UUID>/`、`Files/<UUID>/` 和 `Drawings/<UUID>/`。跨文档复制时，原始文件复制到目标文档的对应目录，目标正文引用新路径。规则也适用于行内附件、指向库内资源的 Markdown 链接和旧画板的 PNG 预览。同一篇文档内可以复用自己的图片和附件，粘贴画板会产生可独立编辑的图源。
+- Git 检查新增资源引用的归属和对应的资源文件。远程图片下载缓存写入 `.quiet/remote-images/`。
 - 最近打开时间、窗口状态、本机文件路径和缓存属于本机应用数据，不进共享清单。
 
 ### 格式校验与写入
@@ -97,7 +98,7 @@ DocxXML 是飞书 / Lark 的文档 XML 格式。`crates/core/tests/fixtures/all-
 
 DocxXML 里没有、本应用自己加的写法。别的工具不认识这些写法，按上一节的规则它们只会被当作未知元素或属性：
 
-- `<drawing path="Drawings/….excalidraw" width="…" height="…"/>` 表示画板。宽高为预览像素尺寸，每次保存写入一份新图源，文档版本和撤销引用各自的图源。旧画板的可选 `preview="Images/….png"` 属性仍可读取。预览像素缓存于内存。导出含图片的 Markdown 时把 PNG 和图源写到导出位置，PDF 从内存嵌入 PNG。
+- `<drawing path="Drawings/<UUID>/….excalidraw" width="…" height="…"/>` 表示画板。宽高为预览像素尺寸。编辑会更新当前文档的图源，编辑旧路径的画板时会在当前文档目录生成图源。旧画板的可选 `preview="Images/….png"` 属性仍可读取。预览像素缓存于内存。导出含图片的 Markdown 时把 PNG 和图源写到导出位置，PDF 从内存嵌入 PNG。
 - `<countdown duration start-time notify color timing/>`：倒计时。云端的倒计时是小组件，不在 DocxXML 里。
 - `<time … is-whole-day="true">`：全天提醒。模型里有 `isWholeDay`，但 XML 里没有这个属性。没有此属性、且时间是本地 23:59 的提醒，也按全天处理。
 - 图片和附件的本地文件写成 `path="…"`（云端用 `token` / `href`）。`<figure><source path=… name=…/></figure>` 表示视频或文件。
@@ -111,7 +112,7 @@ DocxXML 里没有、本应用自己加的写法。别的工具不认识这些写
 
 `.quiet/history/<id>/` 下每个文件是某次保存**之前**的磁盘正文，原样写入，不重新序列化。文件名 `<13 位毫秒时间戳>-<8 位 uuid>.xml|md`：定长时间戳可以直接按文件名排序，uuid 后缀避免两台机器在同一毫秒生成同名文件。命名版本的名称写在旁边的 `<快照文件名>.name`（一行纯文本，最长 40 字），空名字直接删掉这个文件——目录仍然是唯一的索引。
 
-- **生成时机**：`Store::save_now` 成功写入新正文后，用已在内存里的旧文本写快照；旧文本与新文本相同、或距上一份不足 5 分钟时跳过。「保存当前版本」跳过间隔限制，但同一段文本仍然不会重复记一份。
+- **生成时机**：`Store::write_doc` 成功写入新正文后，用已在内存里的旧文本写快照；旧文本与新文本相同、或距上一份不足 5 分钟时跳过。「保存当前版本」跳过间隔限制，但同一段文本仍然不会重复记一份。
 - **保留策略**：每篇文档默认 20 份，可在设置 › 文档库手动设为 1–30 份；整个 `.quiet/history/` 另有 200 MiB 上限，超出时按时间从最旧的开始删。两项都在写入后裁剪。
 - **删除与恢复**：`delete` 把 `.quiet/history/<id>/` 逐个文件（含 `.name`）移到 `.quiet/history-trash/<id>/`，`restore` 搬回；回收站中的正文和随行快照不会因删除时间而自动清理，也不提供彻底删除。裁剪和 200 MiB 预算淘汰时，名称文件跟快照一起删。
 - **命名版本**：抽屉里把鼠标移到某一版上点「命名」，写在旁边的 `.name` 里；抽屉顶部可以「仅看命名」，用来在几十份自动快照里找里程碑。

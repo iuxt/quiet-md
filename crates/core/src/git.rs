@@ -35,7 +35,7 @@ fn is_xml_note(path: &str) -> bool {
 
 fn with_rules(name: &str, mut text: String) -> String {
     let additions = if name == ".gitattributes" { asset_attributes().collect::<Vec<_>>().join("\n") }
-        else { ".DS_Store\n.quiet/\n/Images/remote/*.part\n*.tmp\nquiet.json.bak\n".into() };
+        else { ".DS_Store\n.quiet/\n*.tmp\nquiet.json.bak\n".into() };
     for line in additions.lines() {
         if text.lines().any(|existing| existing == line) { continue }
         if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
@@ -52,26 +52,6 @@ fn write_rules(root: &Path) -> Result<()> {
         if updated != text { crate::store::write_atomic(&path, updated.as_bytes())?; }
     }
     Ok(())
-}
-
-/// Drop the former Git opt-in for internal metadata from existing rule files.
-pub(crate) fn update_internal_ignore(root: &Path) -> Result<()> {
-    let path = safe_path(root, ".gitignore")?;
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    if let Some(updated) = updated_internal_ignore(&text) { crate::store::write_atomic(&path, updated.as_bytes())?; }
-    Ok(())
-}
-
-fn updated_internal_ignore(text: &str) -> Option<String> {
-    let mut updated = String::new();
-    for line in text.split_inclusive('\n') {
-        if line.trim_end_matches(['\r', '\n']) != "!.quiet/format.json" { updated.push_str(line); }
-    }
-    (updated.len() != text.len()).then(|| with_rules(".gitignore", updated))
 }
 
 pub fn is_internal_path(path: &str) -> bool {
@@ -130,7 +110,6 @@ impl LibraryRepo {
         let root = root.canonicalize()?;
         Self::check_location(&root)?;
         let existing = root.join(".git").is_dir().then(|| Repository::open(&root)).transpose()?;
-        update_internal_ignore(&root)?;
         write_rules(&root)?;
         let repo = if let Some(repo) = existing { repo } else {
             let mut options = git2::RepositoryInitOptions::new();
@@ -156,7 +135,7 @@ impl LibraryRepo {
             let connection = origin.connect_auth(git2::Direction::Fetch, Some(callbacks(auth, config)), None)?;
             if let Ok(branch) = connection.default_branch() && let Ok(branch) = branch.as_str() { repo.repo.set_head(branch)?; }
         }
-        repo.pull_from_remote(auth, true)?;
+        repo.pull(auth)?;
         Store::prepare_layout(root)?;
         Ok(repo)
     }
@@ -243,16 +222,12 @@ impl LibraryRepo {
         let previous = before.map(|tree| tree_files(&self.repo, tree)).transpose()?.unwrap_or_default();
         let removed_asset = previous.keys().any(|path| is_asset_path(path) && !files.contains_key(path));
         for (path, &oid) in files.iter().filter(|(path, _)| path.starts_with("Notes/")) {
-            let old = previous.get(path);
-            if old == Some(&oid) && !removed_asset { continue }
+            if previous.get(path) == Some(&oid) && !removed_asset { continue }
             let refs = self.note_assets(path, oid)?;
-            let mut missing = refs.iter().filter(|asset| !files.contains_key(*asset)).peekable();
-            if missing.peek().is_none() { continue }
-            // Older versions allowed broken references. Only block newly broken ones.
-            let old_refs = old.map(|&oid| self.note_assets(path, oid)).transpose()?.unwrap_or_default();
-            for asset in missing {
-                ensure!(old_refs.contains(asset) && !previous.contains_key(asset),
-                    "文章引用的库内资源缺失，请同时暂存相关资源：{path} → {asset}");
+            let id = Path::new(path).file_stem().and_then(|name| name.to_str()).unwrap_or_default();
+            for asset in refs {
+                ensure!(crate::store::explicit_owner(&asset) == Some(id), "文章引用的库内资源不属于该文档：{path} → {asset}");
+                ensure!(files.contains_key(&asset), "文章引用的库内资源缺失，请同时暂存相关资源：{path} → {asset}");
             }
         }
         Ok(())
@@ -276,10 +251,10 @@ impl LibraryRepo {
             let src = if markdown { crate::markdown::percent_decode(src.split(['#', '?']).next().unwrap_or_default()) } else { src };
             let raw = Path::new(src.strip_prefix("file://").unwrap_or(&src));
             let from = if markdown { NOTES } else { "" };
-            let relative = if raw.is_absolute() {
-                raw.strip_prefix(&self.root).ok()?.to_str()?.replace('\\', "/")
-            } else { crate::store::resolve_path(from, &src)? };
-            is_asset_path(&relative).then_some(relative)
+            if let Ok(rel) = raw.strip_prefix(&self.root) { return crate::store::relative_asset_path(&rel.to_string_lossy()); }
+            if let Some(asset) = crate::store::absolute_asset_suffix(&src) { return Some(asset); }
+            crate::store::resolve_path(from, &src).and_then(|path| crate::store::relative_asset_path(&path))
+                .or_else(|| crate::store::relative_asset_path(&src))
         }).collect())
     }
 
@@ -420,7 +395,10 @@ impl LibraryRepo {
         validate_remote(&config.remote)?;
         let commit = self.repo.head()?.peel_to_commit()?;
         let head = commit.tree()?;
-        validate_tree(&self.repo, &tree_files(&self.repo, &head)?)?;
+        let files = tree_files(&self.repo, &head)?;
+        validate_tree(&self.repo, &files)?;
+        let before = (commit.parent_count() != 0).then(|| commit.parent(0)?.tree()).transpose()?;
+        self.validate_commit_assets(&files, before.as_ref())?;
         let pointers = self.pointers(Some(commit.id()), &head)?;
         lfs::Lfs::new(self.repo.path()).transfer(&config, &self.repo.config()?, &pointers, true, auth)?;
         let mut remote = self.remote(&config)?;
@@ -450,9 +428,7 @@ impl LibraryRepo {
     }
 
     /// Fast-forward only. Fetch/LFS failures never change current files or HEAD.
-    pub fn pull(&self, auth: &Auth) -> Result<bool> { self.pull_from_remote(auth, false) }
-
-    fn pull_from_remote(&self, auth: &Auth, cloning: bool) -> Result<bool> {
+    pub fn pull(&self, auth: &Auth) -> Result<bool> {
         ensure!(self.pull_worktree()?.is_some(), "请先提交本地变更，再拉取远端版本");
         let config = self.config()?; validate_remote(&config.remote)?;
         {
@@ -461,7 +437,7 @@ impl LibraryRepo {
             remote.fetch(&[&format!("refs/heads/{}:refs/remotes/origin/{}", config.branch, config.branch)], Some(&mut options), None)?;
         }
         let target = self.repo.find_reference(&format!("refs/remotes/origin/{}", config.branch))?.peel_to_commit()?;
-        let Some(pull) = self.prepare_pull(config, target, auth, cloning)? else { return Ok(false) };
+        let Some(pull) = self.prepare_pull(config, target, auth)? else { return Ok(false) };
         // Re-check after network I/O; callers also hold the Store write lock.
         let working = self.pull_worktree()?.context("拉取期间本地内容发生变化，未覆盖文章")?;
         ensure!(self.config()? == pull.config && self.head_oid() == pull.previous, "拉取期间本地内容发生变化，未覆盖文章");
@@ -475,7 +451,7 @@ impl LibraryRepo {
         if config.auto_pull_minutes == 0 || config.remote.is_empty() || self.pull_worktree()?.is_none() { return Ok(None) }
         validate_remote(&config.remote)?;
         let Some(target) = self.download_branch(&config, auth)? else { return Ok(None) };
-        self.prepare_pull(config, self.repo.find_commit(target)?, auth, false)
+        self.prepare_pull(config, self.repo.find_commit(target)?, auth)
     }
 
     fn download_branch(&self, config: &Config, auth: &Auth) -> Result<Option<Oid>> {
@@ -493,7 +469,7 @@ impl LibraryRepo {
         self.repo.head().ok().and_then(|h| h.target()).unwrap_or(Oid::ZERO_SHA1)
     }
 
-    fn prepare_pull(&self, config: Config, target: git2::Commit<'_>, auth: &Auth, cloning: bool) -> Result<Option<PreparedPull>> {
+    fn prepare_pull(&self, config: Config, target: git2::Commit<'_>, auth: &Auth) -> Result<Option<PreparedPull>> {
         let previous = self.head_oid();
         if previous == target.id() { return Ok(None) }
         if previous != Oid::ZERO_SHA1 {
@@ -502,7 +478,9 @@ impl LibraryRepo {
         }
         let tree = target.tree()?;
         let files = tree_files(&self.repo, &tree)?;
-        validate_library_tree(&self.repo, &files, cloning)?;
+        validate_tree(&self.repo, &files)?;
+        let before = (previous != Oid::ZERO_SHA1).then(|| self.repo.find_commit(previous)?.tree()).transpose()?;
+        self.validate_commit_assets(&files, before.as_ref())?;
         self.download_assets(&config, auth, &target)?;
         Ok(Some(PreparedPull { root: self.root.clone(), config, previous, target: target.id() }))
     }
@@ -539,32 +517,8 @@ impl LibraryRepo {
     fn pull_worktree(&self) -> Result<Option<Worktree>> {
         let (status, working) = self.status_and_worktree()?;
         if status.changes.is_empty() { return Ok(Some(working)) }
-        if let Some(head) = status.head {
-            let changes: Vec<_> = status.changes.iter().filter(|c| !is_internal_path(&c.path)).collect();
-            if changes.is_empty() { return Ok(Some(working)); }
-            if changes.iter().any(|c| c.staged) { return Ok(None); }
-            let tree = self.repo.find_commit(Oid::from_str(&head)?)?.tree()?;
-            // Accept deterministic layout and ignore-rule upgrades only while
-            // their bytes match the changes the app would make from HEAD.
-            let mut generated = BTreeMap::new();
-            if changes.iter().any(|c| c.path == MANIFEST) && let Some(entry) = tree.get_name(MANIFEST)
-                && let Some(upgrade) = Manifest::upgrade(self.repo.find_blob(entry.id())?.content()).ok().flatten() {
-                generated.insert(MANIFEST.to_string(), serde_json::to_vec_pretty(&upgrade.manifest)?);
-                generated.extend(upgrade.bodies.into_iter().map(|(path, xml)| (path, xml.into_bytes())));
-            }
-            if changes.iter().any(|c| c.path == ".gitignore") && let Some(entry) = tree.get_name(".gitignore") {
-                let content = self.repo.find_blob(entry.id())?;
-                if let Some(rules) = updated_internal_ignore(std::str::from_utf8(content.content())?) {
-                    generated.insert(".gitignore".to_string(), rules.into_bytes());
-                }
-            }
-            for change in changes {
-                let Some(expected) = generated.get(&change.path) else { return Ok(None); };
-                let path = safe_path(&self.root, &change.path)?;
-                if !std::fs::metadata(&path).is_ok_and(|meta| meta.len() == expected.len() as u64)
-                    || !std::fs::read(&path).is_ok_and(|bytes| bytes == *expected) { return Ok(None); }
-            }
-            return Ok(Some(working));
+        if status.head.is_some() {
+            return Ok(status.changes.iter().all(|change| is_internal_path(&change.path)).then_some(working));
         }
         // A fresh empty clone has only bootstrap metadata, not an initial commit.
         let shared = Manifest::parse(&std::fs::read(self.root.join(MANIFEST))?)?;
@@ -584,7 +538,7 @@ impl LibraryRepo {
 
     fn tree_manifest(&self, tree: &git2::Tree<'_>) -> Result<BTreeMap<String, Metadata>> {
         let entry = tree.get_name(MANIFEST).context("提交中缺少 quiet.json")?;
-        Ok(manifest_entries(Manifest::parse_historical(self.repo.find_blob(entry.id())?.content())?))
+        Ok(manifest_entries(Manifest::parse(self.repo.find_blob(entry.id())?.content())?))
     }
 
     fn revision_asset_pointer(&self, commit: &str, source: &str) -> Result<Option<(String, Pointer)>> {
@@ -592,13 +546,17 @@ impl LibraryRepo {
         let source = source.strip_prefix("file://").unwrap_or(source).replace('\\', "/");
         self.tree_manifest(&tree)?;
         let managed = |path: &str| is_asset_path(path).then(|| path.to_string());
-        let absolute = source.starts_with('/') || source.as_bytes().get(1) == Some(&b':');
-        let relative = if absolute {
-            let root = self.root.to_string_lossy().replace('\\', "/");
-            source.strip_prefix(&root).and_then(|rest| rest.strip_prefix('/')).and_then(managed)
-                .or_else(|| source.match_indices('/').filter_map(|(i, _)| managed(&source[i + 1..]))
-                    .find(|path| tree.get_path(Path::new(path)).is_ok()))
-        } else { managed(&source) };
+        let relative = |source: &str| {
+            if source.starts_with('/') || source.as_bytes().get(1) == Some(&b':') {
+                let root = self.root.to_string_lossy().replace('\\', "/");
+                source.strip_prefix(&root).and_then(|rest| rest.strip_prefix('/')).and_then(managed)
+                    .or_else(|| source.match_indices('/').filter_map(|(i, _)| managed(&source[i + 1..]))
+                        .find(|path| tree.get_path(Path::new(path)).is_ok()))
+            } else { crate::store::relative_asset_path(source) }
+        };
+        let direct = relative(&source);
+        let relative = if direct.as_ref().is_some_and(|path| tree.get_path(Path::new(path)).is_ok()) { direct }
+            else { relative(&crate::markdown::percent_decode(source.split(['#', '?']).next().unwrap_or_default())).or(direct) };
         let Some(path) = relative else { return Ok(None) };
         let entry = tree.get_path(Path::new(&path))?;
         ensure!(entry.filemode() == 0o100644, "历史资源不是普通文件");
@@ -616,14 +574,13 @@ impl LibraryRepo {
         lfs::Lfs::new(self.repo.path()).read_bounded(&pointer, limit)
     }
 
-    /// A distinct immutable path prevents old images from replacing current ones.
-    pub(super) fn revision_asset(&self, commit: &str, source: &str, preview: bool) -> Result<Option<String>> {
+    /// A cache path prevents old assets from replacing current files.
+    pub(super) fn revision_asset(&self, commit: &str, source: &str) -> Result<Option<String>> {
         let Some((path, pointer)) = self.revision_asset_pointer(commit, source)? else { return Ok(None) };
         let bytes = lfs::Lfs::new(self.repo.path()).read(&pointer)?;
-        let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("bin");
-        let dir = if preview { ".quiet/git-preview" } else { path.split_once('/').context("历史资源目录缺失")?.0 };
-        let name = if dir == DRAWING { uuid::Uuid::new_v4().to_string() } else { pointer.oid };
-        let destination = format!("{dir}/{name}.{ext}");
+        let dir = path.split_once('/').context("历史资源目录缺失")?.0;
+        let name = path.rsplit('/').next().context("历史资源缺少文件名")?;
+        let destination = format!(".quiet/git-preview/{dir}/{}/{name}", pointer.oid);
         let target = safe_path(&self.root, &destination)?;
         std::fs::create_dir_all(target.parent().unwrap())?;
         if !std::fs::read(&target).is_ok_and(|existing| existing == bytes) { crate::store::write_atomic(&target, &bytes)?; }
@@ -789,14 +746,13 @@ fn manifest_entries(shared: Manifest) -> BTreeMap<String, Metadata> {
     let mut entries = BTreeMap::new();
     for note in shared.notes {
         let mut extra = note.extra; extra.insert("title".into(), note.title.into());
-        extra.insert("folderId".into(), note.parent.into());
+        extra.insert("parentId".into(), note.parent.into());
         entries.insert(format!("{NOTES}/{}", note.filename), Metadata { id: note.id, extra });
     }
     for deleted in shared.trash {
-        if let Some(filename) = deleted.filename {
-            let mut extra = deleted.extra; extra.insert("title".into(), deleted.title.into());
-            entries.insert(format!("{NOTES}/{filename}"), Metadata { id: deleted.id, extra });
-        }
+        let path = deleted.body_rel();
+        let mut extra = deleted.extra; extra.insert("title".into(), deleted.title.into());
+        entries.insert(path, Metadata { id: deleted.id, extra });
     }
     entries
 }
@@ -807,7 +763,7 @@ fn collect(root: &Path, dir: &str, out: &mut BTreeSet<String>) -> Result<()> {
     for entry in std::fs::read_dir(dir_path)? {
         let entry = entry?;
         let name = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("资源文件名不是 UTF-8"))?;
-        if name.starts_with('.') || name.ends_with(".bak") || name.ends_with(".tmp") || (dir == "Images/remote" && name.ends_with(".part")) { continue }
+        if name.starts_with('.') || name.ends_with(".bak") || name.ends_with(".tmp") { continue }
         let path = format!("{dir}/{name}");
         ensure!(!entry.file_type()?.is_symlink(), "资源不能使用符号链接：{path}");
         if entry.file_type()?.is_dir() { collect(root, &path, out)?; } else { out.insert(path); }
@@ -832,12 +788,8 @@ fn tree_files(repo: &Repository, tree: &git2::Tree<'_>) -> Result<BTreeMap<Strin
 }
 
 fn validate_tree(repo: &Repository, files: &BTreeMap<String, Oid>) -> Result<()> {
-    validate_library_tree(repo, files, false)
-}
-
-fn validate_library_tree(repo: &Repository, files: &BTreeMap<String, Oid>, cloning: bool) -> Result<()> {
     let bytes = repo.find_blob(*files.get(MANIFEST).context("远端缺少 quiet.json")?)?;
-    let shared = if cloning { Manifest::parse_historical(bytes.content()) } else { Manifest::parse(bytes.content()) }
+    let shared = Manifest::parse(bytes.content())
         .context("远端文档库格式不兼容")?;
     let entries = manifest_entries(shared);
     for path in files.keys() {

@@ -3,36 +3,22 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::store::{InfoRow, Meta, PageWidth};
-use crate::model::{Document, RichText};
 
 /// Version of the shared manifest and its on-disk library layout.
-pub const VERSION: u32 = 3;
-const LEGACY_VERSION: u32 = 2;
+pub const VERSION: u32 = 4;
 pub const FILE: &str = "quiet.json";
 pub const NOTES: &str = "Notes";
 pub(crate) const MAX_BYTES: usize = 16 << 20;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: u32,
-    #[serde(rename = "folders", default, skip_serializing)] legacy_folders: Option<Vec<LegacyFolder>>,
     pub notes: Vec<Note>,
     #[serde(default)] pub trash: Vec<Deleted>,
     #[serde(flatten)] pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for Manifest {
-    fn default() -> Self { Self { version: VERSION, legacy_folders: None, notes: vec![], trash: vec![], extra: BTreeMap::new() } }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct LegacyFolder {
-    pub id: String,
-    pub name: String,
-    #[serde(rename = "parentId", default)] pub parent: Option<String>,
-    #[serde(rename = "createdAt", default, with = "timestamp")] pub created: u64,
-    #[serde(rename = "updatedAt", default, with = "timestamp")] pub modified: u64,
-    #[serde(default, skip_serializing_if = "Options::is_default")] pub options: Options,
-    #[serde(flatten)] pub extra: BTreeMap<String, serde_json::Value>,
+    fn default() -> Self { Self { version: VERSION, notes: vec![], trash: vec![], extra: BTreeMap::new() } }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -40,7 +26,7 @@ pub struct Note {
     pub id: String,
     pub title: String,
     pub filename: String,
-    #[serde(rename = "parentId", alias = "folderId", default)] pub parent: Option<String>,
+    #[serde(rename = "parentId", default)] pub parent: Option<String>,
     #[serde(rename = "createdAt", default, with = "timestamp")] pub created: u64,
     #[serde(rename = "updatedAt", default, with = "timestamp")] pub modified: u64,
     #[serde(default, skip_serializing_if = "Options::is_default")] pub options: Options,
@@ -51,9 +37,8 @@ pub struct Note {
 pub struct Deleted {
     pub id: String,
     pub title: String,
-    /// Missing only on a legacy deleted folder.
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub filename: Option<String>,
-    #[serde(rename = "parentId", alias = "folderId", default)] pub parent: Option<String>,
+    pub filename: String,
+    #[serde(rename = "parentId", default)] pub parent: Option<String>,
     #[serde(rename = "createdAt", default, with = "timestamp")] pub created: u64,
     #[serde(rename = "updatedAt", default, with = "timestamp")] pub modified: u64,
     #[serde(rename = "deletedAt", with = "timestamp")] pub deleted: u64,
@@ -89,56 +74,15 @@ impl Options {
 }
 
 impl Deleted {
-    pub fn body_rel(&self) -> Option<String> { self.filename.as_ref().map(|f| format!("{NOTES}/{f}")) }
-}
-
-pub(crate) struct Upgrade {
-    pub manifest: Manifest,
-    pub bodies: Vec<(String, String)>,
+    pub fn body_rel(&self) -> String { format!("{NOTES}/{}", self.filename) }
 }
 
 impl Manifest {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let manifest = Self::decode(bytes)?;
-        manifest.validate()?; Ok(manifest)
-    }
-
-    pub(crate) fn parse_historical(bytes: &[u8]) -> Result<Self> {
-        let manifest = Self::decode(bytes)?;
-        if manifest.version == LEGACY_VERSION { manifest.validate_layout(true)?; }
-        else { manifest.validate()?; }
-        Ok(manifest)
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self> {
         Self::check_size(bytes.len())?;
-        serde_json::from_slice(bytes).context("quiet.json 清单无效")
-    }
-
-    pub(crate) fn upgrade(bytes: &[u8]) -> Result<Option<Upgrade>> {
-        let mut manifest = Self::parse_historical(bytes)?;
-        if manifest.version == VERSION { return Ok(None); }
-        let mut bodies = vec![];
-        let mut add_body = |filename: &str, title: &str| {
-            let doc = Document { title: RichText::plain(title), ..Default::default() };
-            bodies.push((format!("{NOTES}/{filename}"), crate::docxml::serialize(&doc)));
-        };
-        for f in manifest.legacy_folders.take().unwrap_or_default() {
-            let filename = format!("{}.xml", f.id);
-            add_body(&filename, &f.name);
-            manifest.notes.push(Note { id: f.id, title: f.name, filename, parent: f.parent,
-                created: f.created, modified: f.modified, options: f.options, extra: f.extra });
-        }
-        for t in manifest.trash.iter_mut().filter(|t| t.filename.is_none()) {
-            let filename = format!("{}.xml", t.id);
-            add_body(&filename, &t.title);
-            t.filename = Some(filename);
-        }
-        manifest.version = VERSION;
-        manifest.notes.sort_by(|a, b| a.id.cmp(&b.id));
-        manifest.trash.sort_by(|a, b| a.id.cmp(&b.id));
+        let manifest: Self = serde_json::from_slice(bytes).context("quiet.json 清单无效")?;
         manifest.validate()?;
-        Ok(Some(Upgrade { manifest, bodies }))
+        Ok(manifest)
     }
 
     pub(crate) fn check_size(len: usize) -> Result<()> {
@@ -148,36 +92,25 @@ impl Manifest {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(self.version == VERSION, "不支持的文档库清单版本");
-        ensure!(self.legacy_folders.is_none(), "清单中不能包含旧文件夹");
-        self.validate_layout(false)
-    }
-
-    fn validate_layout(&self, legacy: bool) -> Result<()> {
+        ensure!(!self.extra.contains_key("folders"), "清单中不能包含旧文件夹");
         let mut ids = HashSet::new();
         let mut insert = |id: &str| -> Result<()> {
             ensure!(uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id) && ids.insert(id.to_string()), "清单中存在无效或重复的 UUID"); Ok(())
         };
         let mut parents = HashMap::new();
-        for f in self.legacy_folders.iter().flatten() {
-            insert(&f.id)?;
-            ensure!(!f.name.trim().is_empty(), "文件夹名称不能为空");
-            parents.insert(f.id.as_str(), f.parent.as_deref());
-        }
         for n in &self.notes {
             insert(&n.id)?;
             validate_filename(&n.id, &n.filename)?;
-            if !legacy { parents.insert(n.id.as_str(), n.parent.as_deref()); }
-        }
-        if legacy {
-            for n in &self.notes { ensure!(n.parent.as_deref().is_none_or(|p| parents.contains_key(p)), "文章所在的文件夹不存在"); }
+            ensure!(!n.extra.contains_key("folderId"), "清单须使用 parentId 表示父文档");
+            parents.insert(n.id.as_str(), n.parent.as_deref());
         }
         validate_parents(&parents, false)?;
 
         let mut deleted_parents = HashMap::new();
         for t in &self.trash {
             insert(&t.id)?;
-            if let Some(filename) = &t.filename { validate_filename(&t.id, filename)?; }
-            else { ensure!(legacy, "回收站文档缺少正文文件名"); }
+            validate_filename(&t.id, &t.filename)?;
+            ensure!(!t.extra.contains_key("folderId"), "清单须使用 parentId 表示父文档");
             deleted_parents.insert(t.id.as_str(), t.parent.as_deref());
         }
         validate_parents(&deleted_parents, true)
@@ -195,8 +128,7 @@ impl Manifest {
     pub fn deleted_meta(t: &Deleted) -> Meta {
         Meta { parent: t.parent.clone(), created: t.created, modified: t.modified,
             name: Some(t.title.clone()),
-            markdown: t.filename.as_ref().is_some_and(|f| f.ends_with(".md")),
-            rel: t.filename.as_ref().map(|f| format!("{NOTES}/{f}")).unwrap_or_default(), ..t.options.meta() }
+            markdown: t.filename.ends_with(".md"), rel: t.body_rel(), ..t.options.meta() }
     }
 
     pub fn update(&self, index: &HashMap<String, Meta>, trash: impl Iterator<Item = Deleted>) -> Self {
@@ -246,11 +178,8 @@ mod timestamp {
         serializer.serialize_str(&time.format(&Rfc3339).map_err(serde::ser::Error::custom)?)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-        #[derive(Deserialize)] #[serde(untagged)] enum Value { Number(u64), Text(String) }
-        match Value::deserialize(deserializer)? {
-            Value::Number(n) => Ok(n),
-            Value::Text(text) => OffsetDateTime::parse(&text, &Rfc3339).map_err(D::Error::custom)
-                .and_then(|time| u64::try_from(time.unix_timestamp()).map_err(D::Error::custom)),
-        }
+        let text = String::deserialize(deserializer)?;
+        OffsetDateTime::parse(&text, &Rfc3339).map_err(D::Error::custom)
+            .and_then(|time| u64::try_from(time.unix_timestamp()).map_err(D::Error::custom))
     }
 }

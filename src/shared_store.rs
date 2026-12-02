@@ -29,7 +29,7 @@ impl SharedStore {
     }
     pub fn forget_loaded(&self, id: &str) { self.0.borrow().forget_loaded(id); }
     pub fn recover_later(&self, doc: &Document) -> Result<()> { self.0.borrow().recover_later(doc) }
-    pub fn save(&mut self, id: &str, doc: &Document) -> Result<Meta> { self.0.borrow_mut().save(id, doc) }
+    pub fn save(&mut self, id: &str, doc: &Document) -> Result<(Meta, Option<Document>)> { self.0.borrow_mut().save_for_edit(id, doc) }
     pub fn create_from(&mut self, doc: &Document) -> Result<String> { self.0.borrow_mut().create_from(doc) }
     pub fn size_of(&self, id: &str, doc: &Document) -> u64 { self.0.borrow_mut().size_of(id, doc) }
     pub fn list_trash(&mut self) -> Vec<TrashEntry> { self.0.borrow_mut().list_trash() }

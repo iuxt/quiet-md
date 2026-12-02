@@ -39,9 +39,9 @@ def library(root, docs):
         key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"quiet-stress-{i}-{title}"))
         text = f"<title>{escape(title)}</title>\n{body}\n" if ext == "xml" else f"# {title}\n\n{body}\n"
         (root / f"Notes/{key}.{ext}").write_text(text)
-        notes.append({"id": key, "title": title, "filename": f"{key}.{ext}", "folderId": None,
+        notes.append({"id": key, "title": title, "filename": f"{key}.{ext}", "parentId": None,
                       "options": {"root_order": i, "created": 1794900000, "modified": 1794900000}})
-    (root / "quiet.json").write_text(json.dumps({"version": 2, "folders": [], "notes": notes, "trash": []}))
+    (root / "quiet.json").write_text(json.dumps({"version": 4, "notes": notes, "trash": []}))
 
 
 def main():

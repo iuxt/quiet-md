@@ -12,8 +12,8 @@ for i in range(100):
  id=str(uuid.uuid5(uuid.NAMESPACE_URL,f'quiet-search-row-{i}'))
  title=f'{"Needle" if i%2==0 else "Document"} {i:03d}'
  (source/f'Notes/{id}.xml').write_text(f'<title>{title}</title>\n<p>Needle body {i:03d}. '+('Search context 中文. '*(1+i%5))+'</p>\n')
- notes.append({'id':id,'filename':f'{id}.xml','title':title,'folderId':None,'options':{'root_order':i}})
-(source/'quiet.json').write_text(json.dumps({'version':2,'folders':[],'notes':notes,'trash':[]}))
+ notes.append({'id':id,'filename':f'{id}.xml','title':title,'parentId':None,'options':{'root_order':i}})
+(source/'quiet.json').write_text(json.dumps({'version':4,'notes':notes,'trash':[]}))
 script=root/'script.txt';script.write_text('''resize 1280 800
 wait 1400
 move 1230 750

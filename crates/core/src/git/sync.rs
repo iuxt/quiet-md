@@ -25,7 +25,10 @@ impl LibraryRepo {
         let Some(remote) = remote else { return Ok(false) };
         if remote == local.id() || self.repo.graph_descendant_of(local.id(), remote)? { return Ok(false) }
         let upstream = self.repo.find_commit(remote)?;
-        validate_tree(&self.repo, &tree_files(&self.repo, &upstream.tree()?)?)?;
+        let upstream_files = tree_files(&self.repo, &upstream.tree()?)?;
+        validate_tree(&self.repo, &upstream_files)?;
+        let base = self.repo.find_commit(self.repo.merge_base(local.id(), remote)?)?.tree()?;
+        self.validate_commit_assets(&upstream_files, Some(&base))?;
         let tip = if self.repo.graph_descendant_of(remote, local.id())? { remote }
             else { self.replay_local_commits(local.id(), remote, &config)? };
         let tip = self.repo.find_commit(tip)?;
@@ -182,6 +185,6 @@ impl NoteVersion<'_> {
     fn title(&self) -> &str { match self.meta { NoteMeta::Active(n) => &n.title, NoteMeta::Trashed(n) => &n.title } }
     fn path(&self) -> String { match self.meta {
         NoteMeta::Active(n) => format!("{NOTES}/{}", n.filename),
-        NoteMeta::Trashed(n) => n.body_rel().expect("current manifest has a body for every trashed note"),
+        NoteMeta::Trashed(n) => n.body_rel(),
     } }
 }

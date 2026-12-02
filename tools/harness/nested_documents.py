@@ -1,4 +1,4 @@
-"""Migrate a version 2 library, edit a former folder and work with its child documents."""
+"""Edit a parent note and work with its child documents in a version 4 library."""
 import json
 import os
 from pathlib import Path
@@ -20,10 +20,13 @@ body = "<title>Stored body title</title>\n<p>Original body.</p>\n"
 (source / ".quiet/preferences.json").write_text(json.dumps({
     "appearance": "light", "english": True, "quick_hotkey": False,
 }))
-(source / "quiet.json").write_text(json.dumps({"version": 2, "folders": [
-    {"id": folder, "name": "Projects", "parentId": None, "options": {"root_order": 1}},
-    {"id": child, "name": "Archive", "parentId": folder, "options": {"order": 1}},
-], "notes": [{"id": note, "title": "Planning", "filename": f"{note}.xml", "folderId": folder, "options": {"order": 2}}], "trash": []}))
+(source / f"Notes/{folder}.xml").write_text("<title>Projects</title>\n<p></p>\n")
+(source / f"Notes/{child}.xml").write_text("<title>Archive</title>\n<p></p>\n")
+(source / "quiet.json").write_text(json.dumps({"version": 4, "notes": [
+    {"id": folder, "title": "Projects", "filename": f"{folder}.xml", "parentId": None, "options": {"root_order": 1}},
+    {"id": child, "title": "Archive", "filename": f"{child}.xml", "parentId": folder, "options": {"order": 1}},
+    {"id": note, "title": "Planning", "filename": f"{note}.xml", "parentId": folder, "options": {"order": 2}},
+], "trash": []}))
 def run_steps(name, source, steps):
     script = work / f"{name}.txt"
     script.write_text(steps)
@@ -64,8 +67,7 @@ shot created
 """)
 lib = run / "lib"
 manifest = json.loads((lib / "quiet.json").read_text())
-assert manifest["version"] == 3 and "folders" not in manifest, manifest
-assert (lib / ".quiet/manifest-v2.json").read_bytes() == (source / "quiet.json").read_bytes()
+assert manifest["version"] == 4 and "folders" not in manifest, manifest
 notes = {n["id"]: n for n in manifest["notes"]}
 assert notes[folder]["title"] == "Projects", notes
 assert "Project parent body" in (lib / f"Notes/{folder}.xml").read_text()

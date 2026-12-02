@@ -693,7 +693,7 @@ impl Workspace {
         self.leave_document(window, cx);
         self.view = View::Doc;
         let editor = cx.new(|cx| {
-            let mut e = Editor::new(core, modified, width, window, cx);
+            let mut e = Editor::new(id.to_string(), core, modified, width, window, cx);
             e.restore_top = top;
             e.cat_pinned = pinned;
             e.markdown = meta.as_ref().is_some_and(|m| m.markdown);
@@ -1159,7 +1159,7 @@ impl Workspace {
         let doc = &ed.read(cx).core.doc;
         let (title, icon, body, reminders, links) = (doc.title.text.clone(), doc.icon.clone(), doc.plain_text(), doc.reminders(), doc.doc_links());
         match self.store.save(&id, doc) {
-            Ok(meta) => {
+            Ok((meta, owned)) => {
                 if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
                     e.title = title;
                     e.icon = icon;
@@ -1170,6 +1170,10 @@ impl Workspace {
                 }
                 self.sync_links(cx);
                 ed.update(cx, |e, cx| {
+                    if let Some(doc) = owned {
+                        e.core.doc = doc;
+                        e.core.generation = e.core.generation.wrapping_add(1);
+                    }
                     e.modified = meta.modified;
                     cx.notify();
                 });

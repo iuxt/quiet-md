@@ -86,8 +86,8 @@ impl Editor {
         let (root, source) = (Store::root_dir(), d.source.clone());
         cx.spawn_in(window, async move |this, cx| {
             let loaded = cx.background_executor().spawn(async move {
-                let bytes = drawing_scene::source_bytes(&root, &source)?;
-                Ok::<_, anyhow::Error>((DrawingScene::load(&bytes)?, Pointer::of(&bytes)))
+                let (bytes, revision) = drawing_scene::source_for_edit(&root, &source)?;
+                Ok::<_, anyhow::Error>((DrawingScene::load(&bytes)?, revision))
             }).await;
             let _ = this.update_in(cx, |ed, window, cx| {
                 if ed.drawing.is_some() { return; }
@@ -445,8 +445,8 @@ impl DrawingEditor {
                     d.parent.update(cx, |ed, _| -> anyhow::Result<_> {
                         anyhow::ensure!(d.target.valid(ed), "drawing target changed");
                         let drawing = match &d.target {
-                            Target::Insert { .. } => Store::save_drawing(&root, &source, w, h)?,
-                            Target::Edit(_, drawing, previous) => Store::update_drawing(&root, &drawing.source, previous, &source, w, h)?,
+                            Target::Insert { .. } => Store::save_drawing(&root, &ed.document_id, &source, w, h)?,
+                            Target::Edit(_, drawing, previous) => Store::update_drawing(&root, &ed.document_id, &drawing.source, previous, &source, w, h)?,
                         };
                         Ok((drawing, Pointer::of(&source)))
                     })?

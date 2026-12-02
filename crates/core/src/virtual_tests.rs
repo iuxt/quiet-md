@@ -160,8 +160,10 @@ fn save_rechecks_manifest_after_same_size_external_change() {
     let body = store.path(&id);
     let original = std::fs::read(&body).unwrap();
     let json = std::fs::read_to_string(&file).unwrap();
-    let invalid = json.replacen("\"version\": 3", "\"version\": 4", 1);
+    let version = crate::manifest::VERSION.to_string();
+    let invalid = json.replacen(&format!("\"version\": {version}"), &format!("\"version\": {}", "0".repeat(version.len())), 1);
     assert_ne!(json, invalid);
+    assert_eq!(json.len(), invalid.len());
     std::fs::write(&file, invalid).unwrap();
     assert!(store.save(&id, &doc("Changed")).is_err());
     assert_eq!(std::fs::read(&body).unwrap(), original);
@@ -178,8 +180,10 @@ fn virtual_markdown_assets_stay_relative_and_git_moves_only_change_manifest() {
     assert_eq!(Store::shape_at(&lib.0), shape);
     let mut document = doc("Images"); document.blocks = vec![Block::new(BlockKind::Image { src_kind: "path".into(), src: "Images/test.png".into(), width: None, height: None, caption: None, crop: None }, RichText::default())];
     let id = s.create_markdown(&document, "").unwrap(); let path = s.file_path(&id).unwrap();
-    assert!(std::fs::read_to_string(&path).unwrap().contains("../Images/test.png"));
-    assert_eq!(s.load(&id).unwrap().asset_sources(), vec![lib.0.join("Images/test.png").to_string_lossy().into_owned()]);
+    assert!(std::fs::read_to_string(&path).unwrap().contains(&format!("../Images/{id}/")));
+    let sources = s.load(&id).unwrap().asset_sources();
+    assert!(Path::new(&sources[0]).starts_with(lib.0.join("Images").join(&id)));
+    assert_eq!(std::fs::read(&sources[0]).unwrap(), b"picture");
     let loaded = s.load_for_edit(&id, false).unwrap(); s.save(&id, &loaded).unwrap();
     assert!(!std::fs::read_to_string(&path).unwrap().contains(lib.0.to_str().unwrap()));
     let folder = s.create_from_in(&doc("Virtual"), None).unwrap(); s.enable_git().unwrap();
@@ -189,6 +193,126 @@ fn virtual_markdown_assets_stay_relative_and_git_moves_only_change_manifest() {
     assert_eq!(std::fs::read(path).unwrap(), bytes);
     let changes = repo.status().unwrap().changes; assert_eq!(changes.len(), 1); assert_eq!(changes[0].path, "quiet.json");
     repo.commit("metadata").unwrap(); assert_eq!(s.git_versions(&id).unwrap().len(), 2);
+}
+
+#[test]
+fn pasting_an_image_copies_original_bytes_into_the_destination_note() {
+    use crate::model::{Block, BlockKind, RichText, Table, TableCell};
+    let lib = Library::new(); let mut store = lib.open();
+    let a = store.create_from(&doc("A")).unwrap();
+    let b = store.create_from(&doc("B")).unwrap();
+    let src = write_image(&lib.0, &a, "original.png", b"original image").unwrap();
+    let image = Block::new(BlockKind::Image { src_kind: "path".into(), src: src.clone(), width: Some(120.), height: None,
+        caption: Some("Caption".into()), crop: Some([0.1, 0.1, 0.9, 0.9]) }, RichText::default());
+    let mut cell = TableCell::empty();
+    cell.blocks = vec![image];
+    let mut original = doc("A");
+    original.blocks = vec![Block::new(BlockKind::Table(Table { col_widths: vec![120.], header_rows: 0, header_col: false, rows: vec![vec![cell]] }), RichText::default())];
+    store.save(&a, &original).unwrap();
+    let mut pasted = docxml::parse(&docxml::serialize(&original)).unwrap().blocks;
+    Store::copy_pasted_assets(&lib.0, &a, &mut pasted, false).unwrap();
+    assert_eq!(std::fs::read_dir(lib.0.join("Images").join(&a)).unwrap().count(), 1);
+    Store::copy_pasted_assets(&lib.0, &b, &mut pasted, false).unwrap();
+    let mut target = doc("B");
+    target.blocks = vec![Block::text("")];
+    let mut editor = crate::editor::core::Core::new(target);
+    editor.paste_blocks(pasted);
+    let destination = editor.doc;
+    let copied = destination.asset_sources().pop().unwrap();
+    assert!(copied.starts_with(&format!("Images/{b}/")));
+    assert_eq!(std::fs::read(lib.0.join(&copied)).unwrap(), b"original image");
+    store.save(&b, &destination).unwrap();
+    assert_eq!(store.load(&a).unwrap().asset_sources(), [src.as_str()]);
+    let mut pasted_again = docxml::parse(&docxml::serialize(&original)).unwrap().blocks;
+    Store::copy_pasted_assets(&lib.0, &b, &mut pasted_again, false).unwrap();
+    assert_eq!(std::fs::read_dir(lib.0.join("Images").join(&b)).unwrap().count(), 1);
+    std::fs::write(lib.0.join(src), b"changed original").unwrap();
+    let loaded = store.load(&b).unwrap();
+    assert_eq!(loaded.asset_sources(), [copied.as_str()]);
+    loaded.for_each_block(|block| {
+        if let BlockKind::Image { width, caption, crop, .. } = &block.kind {
+            assert_eq!((*width, caption.as_deref(), *crop), (Some(120.), Some("Caption"), Some([0.1, 0.1, 0.9, 0.9])));
+        }
+    });
+    assert_eq!(std::fs::read(lib.0.join(copied)).unwrap(), b"original image");
+}
+
+#[test]
+fn copies_and_imports_keep_inline_files_drawings_and_previews_with_their_note() {
+    let lib = Library::new(); let mut store = lib.open();
+    let source = store.create_from(&doc("Source")).unwrap();
+    let target = store.create_from(&doc("Target")).unwrap();
+    let file = format!("Files/{source}/Report.pdf");
+    std::fs::create_dir_all(lib.0.join("Files").join(&source)).unwrap();
+    std::fs::write(lib.0.join(&file), b"attachment").unwrap();
+    let preview = write_image(&lib.0, &source, "preview.png", b"preview").unwrap();
+    let drawing = Store::save_drawing(&lib.0, &source, b"scene", 400, 200).unwrap();
+    let xml = format!(r#"<title>Source</title><p><source path="{file}" name="Inline report"/></p><figure><source path="{file}" name="Report"/></figure><drawing path="{}" preview="{preview}" width="400" height="200"/>"#, drawing.source);
+    let original = docxml::parse(&xml).unwrap();
+    store.save(&source, &original).unwrap();
+
+    let mut copied = docxml::parse(&xml).unwrap();
+    copied.title = crate::model::RichText::plain("Target");
+    let before_paste = copied.asset_sources();
+    Store::copy_pasted_assets(&lib.0, &target, &mut copied.blocks, false).unwrap();
+    let owned = copied.asset_sources();
+    assert_eq!(owned.len(), 4);
+    for (src, dest) in before_paste.iter().zip(&owned) {
+        let dir = src.split('/').next().unwrap();
+        assert!(dest.starts_with(&format!("{dir}/{target}/")), "{dest}");
+        assert_eq!(std::fs::read(lib.0.join(src)).unwrap(), std::fs::read(lib.0.join(dest)).unwrap());
+    }
+    assert_eq!(owned[0], owned[1]);
+    store.save(&target, &copied).unwrap();
+    let duplicate = store.create_from(&copied).unwrap();
+    for asset in store.load(&duplicate).unwrap().asset_sources() {
+        assert_eq!(asset.split('/').nth(1), Some(duplicate.as_str()));
+    }
+    Store::update_drawing(&lib.0, &source, &drawing.source, &crate::git::Pointer::of(b"scene"), b"edited source", 600, 400).unwrap();
+    assert_eq!(std::fs::read(lib.0.join(&owned[2])).unwrap(), b"scene");
+    assert_eq!(store.load(&target).unwrap().asset_sources(), owned);
+
+    // Dropping a raw body into Notes uses the same ownership enforcement.
+    std::fs::write(lib.0.join("Notes/adopt.xml"), xml).unwrap();
+    store.list();
+    let adopted = store.manifest.notes.iter().find(|note| note.title == "Source" && note.id != source).unwrap();
+    for asset in store.load(&adopted.id).unwrap().asset_sources() {
+        assert_eq!(asset.split('/').nth(1), Some(adopted.id.as_str()));
+    }
+}
+
+#[test]
+fn markdown_attachment_links_get_owned_paths_and_keep_their_labels() {
+    let lib = Library::new(); let mut store = lib.open();
+    let source = store.create_from(&doc("Source")).unwrap();
+    let target = store.create_markdown(&doc("Target"), "").unwrap();
+    let path = format!("Files/{source}/My report.pdf");
+    std::fs::create_dir_all(lib.0.join("Files").join(&source)).unwrap();
+    std::fs::write(lib.0.join(&path), b"report").unwrap();
+    let clipboard = format!("[**Report**](../%46iles/{source}/My%20report.pdf#page=2)");
+    let mut copied = crate::markdown::parse_file(&clipboard, "Target", None);
+    Store::copy_pasted_assets(&lib.0, &target, &mut copied.blocks, true).unwrap();
+    store.save(&target, &copied).unwrap();
+    let text = std::fs::read_to_string(store.file_path(&target).unwrap()).unwrap();
+    assert!(text.contains(&format!("[**Report**](../Files/{target}/")), "{text}");
+    assert!(text.contains("My%20report.pdf#page=2)"), "{text}");
+    let saved = store.load(&target).unwrap();
+    let assets = saved.asset_sources();
+    let link = assets[0].split('#').next().unwrap();
+    let path = relative_asset_path(&crate::markdown::percent_decode(link)).unwrap();
+    assert_eq!(std::fs::read(lib.0.join(path)).unwrap(), b"report");
+}
+
+#[test]
+fn editing_a_legacy_drawing_copies_before_updating() {
+    let lib = Library::new(); let mut store = lib.open();
+    let a = store.create_from(&doc("A")).unwrap();
+    let b = store.create_from(&doc("B")).unwrap();
+    let original = Store::save_drawing(&lib.0, &a, b"original", 300, 200).unwrap();
+    let updated = Store::update_drawing(&lib.0, &b, &original.source, &crate::git::Pointer::of(b"original"), b"updated", 300, 200).unwrap();
+    assert!(updated.source.starts_with(&format!("Drawings/{b}/")));
+    assert_eq!(std::fs::read(lib.0.join(updated.source)).unwrap(), b"updated");
+    assert_eq!(std::fs::read(lib.0.join(original.source)).unwrap(), b"original");
 }
 
 #[test]
@@ -284,7 +408,7 @@ fn trash_changes_only_metadata_and_never_readopts_bodies() {
         };
         a.delete(&id).unwrap(); check_body();
         let manifest = lib.manifest(); assert!(manifest.notes.is_empty());
-        assert_eq!(manifest.trash[0].body_rel().unwrap(), format!("Notes/{}.{}", id, if markdown { "md" } else { "xml" }));
+        assert_eq!(manifest.trash[0].body_rel(), format!("Notes/{}.{}", id, if markdown { "md" } else { "xml" }));
         assert!(!lib.0.join(".quiet/trash").exists());
         assert!(a.list().is_empty()); assert!(b.list().is_empty()); assert_eq!(b.list_trash()[0].id, id);
         let mut reopened = lib.open(); assert!(reopened.list().is_empty()); assert_eq!(reopened.list_trash()[0].id, id); check_body();
@@ -302,7 +426,7 @@ fn invalid_manifest_versions_are_refused_without_changing_the_library() {
     let body = std::fs::read(store.path(&id)).unwrap();
     let path = lib.0.join(FILE);
     let mut manifest = lib.manifest();
-    for version in [0, 1, crate::manifest::VERSION + 1] {
+    for version in [0, 1, 2, 3, crate::manifest::VERSION + 1] {
         manifest.version = version;
         let bytes = serde_json::to_vec(&manifest).unwrap();
         std::fs::write(&path, &bytes).unwrap();
@@ -318,58 +442,6 @@ fn invalid_manifest_versions_are_refused_without_changing_the_library() {
     assert!(Store::open_at(lib.0.clone()).is_err());
     assert!(!path.exists());
     assert_eq!(std::fs::read(store.path(&id)).unwrap(), body);
-}
-
-#[test]
-fn v2_folders_become_editable_documents_with_the_same_ids() {
-    let lib = Library::new(); drop(lib.open());
-    let id = || uuid::Uuid::new_v4().to_string();
-    let (parent, child, deleted, deleted_child) = (id(), id(), id(), id());
-    let child_body = b"Child body\n";
-    std::fs::write(lib.0.join(format!("Notes/{child}.md")), child_body).unwrap();
-    let deleted_body = docxml::serialize(&doc("Stored deleted title"));
-    std::fs::write(lib.0.join(format!("Notes/{deleted_child}.xml")), &deleted_body).unwrap();
-    let v2 = serde_json::to_vec(&serde_json::json!({
-        "version": 2, "source": "keep",
-        "folders": [{"id": parent, "name": "Parent", "options": {"root_order": 7, "pinned": true}, "custom": "folder data"}],
-        "notes": [{"id": child, "title": "Child", "filename": format!("{child}.md"), "folderId": parent, "options": {"order": 2}}],
-        "trash": [
-            {"id": deleted, "title": "Deleted parent", "folderId": parent, "deletedAt": 20},
-            {"id": deleted_child, "title": "Deleted child", "filename": format!("{deleted_child}.xml"), "folderId": deleted, "rootId": deleted, "deletedAt": 20}
-        ]
-    })).unwrap();
-    std::fs::write(lib.0.join(FILE), &v2).unwrap();
-
-    let body = lib.0.join(format!("Notes/{parent}.xml"));
-    std::fs::write(&body, b"UUID collision").unwrap();
-    assert!(Store::open_at(lib.0.clone()).is_err());
-    assert_eq!(std::fs::read(lib.0.join(FILE)).unwrap(), v2);
-    assert_eq!(std::fs::read(&body).unwrap(), b"UUID collision");
-    // Simulate an interruption just after backing up the manifest and creating the first body.
-    let backup = lib.0.join(".quiet/manifest-v2.json");
-    std::fs::write(&backup, &v2).unwrap();
-    std::fs::write(&body, docxml::serialize(&doc("Parent"))).unwrap();
-
-    let mut store = lib.open();
-    let upgraded = lib.manifest();
-    assert_eq!(upgraded.extra["source"], "keep");
-    let parent_note = upgraded.notes.iter().find(|n| n.id == parent).unwrap();
-    assert_eq!(parent_note.extra["custom"], "folder data");
-    assert_eq!(parent_note.options.root_order, Some(7));
-    assert!(parent_note.options.pinned);
-    assert_eq!(std::fs::read(backup).unwrap(), v2);
-    assert_eq!(std::fs::read(store.path(&child)).unwrap(), child_body);
-    assert_eq!(store.index[&child].parent.as_deref(), Some(parent.as_str()));
-    assert_eq!(store.load_trash(&deleted).unwrap().title.text, "Deleted parent");
-    assert_eq!(std::fs::read_to_string(store.trash_path(&deleted_child)).unwrap(), deleted_body);
-    assert!(!store.restore(&deleted).unwrap());
-    let mut edited = store.load_for_edit(&parent, false).unwrap();
-    edited.blocks.push(crate::model::Block::text("Edited parent"));
-    store.save(&parent, &edited).unwrap();
-    let mut reopened = lib.open();
-    assert_eq!(reopened.load(&parent).unwrap().plain_text().trim(), "Edited parent");
-    assert_eq!(reopened.index[&deleted_child].parent.as_deref(), Some(deleted.as_str()));
-    assert!(reopened.list_trash().is_empty());
 }
 
 #[test]

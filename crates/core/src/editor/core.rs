@@ -3236,15 +3236,17 @@ impl Core {
     /// (one paragraph per line), and the target disables the rules for its
     /// own kind.
     pub fn paste_markdown(&mut self, s: &str) {
+        self.paste_markdown_with(s, |_| Ok(())).expect("identity paste cannot fail");
+    }
+
+    pub fn paste_markdown_with(&mut self, s: &str, prepare: impl FnOnce(&mut [Block]) -> anyhow::Result<()>) -> anyhow::Result<()> {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         let id = self.sel.head.block;
         if id == TITLE || self.is_code(id) {
-            return self.paste_text(&s);
+            self.paste_text(&s);
+            return Ok(());
         }
         let empty_target = self.sel.is_collapsed() && self.block_sel.is_none() && self.len_of(id) == 0;
-        if !empty_target {
-            return self.paste_blocks(crate::paste::markdown_inline_lines(&s));
-        }
         let kind = self.kind_of(id).cloned();
         let off = crate::paste::Off {
             bullet: matches!(kind, Some(BlockKind::Bullet)),
@@ -3254,11 +3256,15 @@ impl Core {
             code_divider: self.parent_kind_is(id, |k| matches!(k, BlockKind::Callout { .. })),
             ..Default::default()
         };
-        let blocks = crate::paste::markdown_to_blocks(&s, off);
+        let mut blocks = if empty_target { crate::paste::markdown_to_blocks(&s, off) } else { crate::paste::markdown_inline_lines(&s) };
         if blocks.is_empty() {
-            return self.paste_text(&s);
+            self.paste_text(&s);
+        } else {
+            crate::markdown::drawing_embeds(&mut blocks);
+            prepare(&mut blocks)?;
+            self.paste_blocks(blocks);
         }
-        self.paste_blocks(blocks);
+        Ok(())
     }
 
     /// Selected content as blocks (for internal copy).

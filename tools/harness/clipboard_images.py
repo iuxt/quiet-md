@@ -20,8 +20,8 @@ source = work / "source"
 doc_id = "aaaaaaaa-0000-0000-0000-000000000001"
 (source / ".quiet").mkdir()
 (source / "quiet.json").write_text(json.dumps({
-    "version": 2, "folders": [], "trash": [],
-    "notes": [{"id": doc_id, "title": "Screenshot paste", "filename": f"{doc_id}.xml", "createdAt": 1, "updatedAt": 1}],
+    "version": 4, "trash": [],
+    "notes": [{"id": doc_id, "title": "Screenshot paste", "filename": f"{doc_id}.xml", "createdAt": "1970-01-01T00:00:01Z", "updatedAt": "1970-01-01T00:00:01Z"}],
 }))
 (source / ".quiet/preferences.json").write_text(json.dumps({
     "appearance": "light", "english": True, "quick_hotkey": False,
@@ -71,9 +71,9 @@ shot result
         paragraphs = ["".join(p.itertext()) for p in doc.findall("p")]
         assert paragraphs == ["Before", "After"], f"{name}: caret text changed: {paragraphs}"
         for image in images:
-            path = Path(image.attrib["src"])
-            if not path.is_absolute():
-                path = folder / "lib" / path
+            relative = Path(image.attrib["path"])
+            assert relative.parts[:2] == ("Images", doc_id), f"{name}: image is outside its document directory"
+            path = folder / "lib" / relative
             assert path.suffix == ".png", f"{name}: image is not portable PNG"
             assert list(Image.open(path).convert("RGBA").getdata()) == list(pixels.getdata()), f"{name}: pixels changed"
     elif expected_text is not None:

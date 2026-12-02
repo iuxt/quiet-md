@@ -9,7 +9,7 @@ Each src/*.xml is one document (file name order = reading order). Placeholders:
   {{reminder-day:YYYY-MM-DD}}       whole-day reminder, notified 09:00 that day
   {{countdown:YYYY-MM-DD HH:MM}}    countdown block to that moment (blue)
   {{button:Action|url|text|color}}  inline button (OpenLink / DuplicatePage)
-Assets under guides/assets are copied to the library's resource directories.
+Each referenced asset is copied to its document's UUID directory.
 
 The output is a Quiet.md library with virtual folder identities in quiet.json,
 fixed Notes/<UUID>.xml bodies and relative document links.
@@ -63,7 +63,15 @@ def rel_path(frm, to):
 paths = {k: f"Notes/{ids[k]}.xml" for k, _, _ in KEYS.values()}
 here_dir = ""
 
-def fill(x):
+def copy_asset(directory, owner, name, source):
+    destination = f"{directory}/{owner}/{name}"
+    target = out / destination
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        shutil.copy2(source, target)
+    return destination
+
+def fill(x, owner):
     def doc(m):
         k = m.group(1)
         assert k in ids, f"unknown doc {k}"
@@ -93,11 +101,14 @@ def fill(x):
     # A cover is a file in the library: bring the app's gallery image along.
     def cover(m):
         name = m.group(1)
-        covers.add(name)
-        return f'cover="Images/guides/covers/{name}"'
-    return re.sub(r'cover="covers/([^"]+)"', cover, x)
-
-covers = set()
+        path = copy_asset("Images", owner, f"covers/{name}", here.parent.parent / "assets" / "covers" / name)
+        return f'cover="{path}"'
+    def asset(m):
+        attr, directory, name = m.groups()
+        path = copy_asset(directory, owner, name, here / "assets" / name)
+        return f'{attr}="{path}"'
+    x = re.sub(r'cover="covers/([^"]+)"', cover, x)
+    return re.sub(r'\b(path|src|preview|cover)="(Images|Files|Drawings)/guides/([^"]+)"', asset, x)
 
 if out.exists() and any(out.iterdir()):
     sys.exit(f"{out} is not empty")
@@ -108,7 +119,7 @@ order = list(KEYS.values())
 inside = {}
 for i, (k, parent, pinned) in enumerate(order):
     here_dir = paths[k].rpartition("/")[0]
-    (out / paths[k]).write_text(fill(srcs[k]))
+    (out / paths[k]).write_text(fill(srcs[k], ids[k]))
     # Reading order is written out: TOP places the top level, and each parent's
     # children are numbered in source order.
     t = now - 60 * i
@@ -131,23 +142,6 @@ for k, parent, _ in order:
     options = {key: value for key, value in meta.items() if key not in ("id", "created", "modified")}
     notes.append({"id": ids[k], "title": titles[k], "filename": f"{ids[k]}.xml", "parentId": ids[parent] if parent else None,
                   "createdAt": stamp(meta["created"]), "updatedAt": stamp(meta["modified"]), "options": options})
-manifest = {"version": 3, "notes": sorted(notes, key=lambda n: n["id"]), "trash": []}
+manifest = {"version": 4, "notes": sorted(notes, key=lambda n: n["id"]), "trash": []}
 (out / "quiet.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-for asset in sorted((here / "assets").rglob("*")):
-    if not asset.is_file() or asset.name.startswith("."):
-        continue
-    ext = asset.suffix.lower()
-    if ext in {".jpeg", ".jpg", ".png", ".gif", ".webp", ".bmp"}:
-        folder = "Images"
-    elif ext == ".excalidraw":
-        folder = "Drawings"
-    else:
-        folder = "Files"
-    dest = out / folder / "guides" / asset.relative_to(here / "assets")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(asset, dest)
-cover_dir = out / "Images" / "guides" / "covers"
-cover_dir.mkdir(parents=True, exist_ok=True)
-for name in sorted(covers):
-    shutil.copy2(here.parent.parent / "assets" / "covers" / name, cover_dir / name)
 print(out)

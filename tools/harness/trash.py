@@ -20,12 +20,12 @@ md = "44444444-4444-4444-8444-444444444444"
 }))
 
 def deleted(id, title, parent=None, filename=None, root=None):
-    return dict(id=id, title=title, parentId=parent, filename=filename or id + ".xml", deletedAt=1794800000, rootId=root)
+    return dict(id=id, title=title, parentId=parent, filename=filename or id + ".xml", deletedAt="2026-11-16T03:33:20Z", rootId=root)
 
 trash = [deleted(folder, "Deleted parent"), deleted(nested, "Nested", folder, root=folder),
          deleted(xml, "Deleted XML", nested, xml + ".xml", folder),
          deleted(md, "Deleted Markdown", nested, md + ".md", folder)]
-(source / "quiet.json").write_text(json.dumps(dict(version=3, notes=[], trash=trash)))
+(source / "quiet.json").write_text(json.dumps(dict(version=4, notes=[], trash=trash)))
 xml_body = "<title>Old stored title</title>\n<p>Current deleted document.</p>\n"
 md_body = "# Markdown in Trash\n\nCurrent Markdown body.\n"
 (source / "Notes" / f"{xml}.xml").write_text(xml_body)

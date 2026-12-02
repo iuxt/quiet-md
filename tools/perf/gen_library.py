@@ -6,7 +6,7 @@ compilation that the benchmark opens, types into and scrolls.
     python3 tools/perf/gen_library.py /tmp/quiet-perf/library
 
 All content is synthetic. Deterministic (fixed seed)."""
-import json, os, random, sys, time
+import datetime as dt, json, os, random, sys, time
 from xml.sax.saxutils import escape as esc
 
 R = random.Random(20261023)
@@ -126,7 +126,12 @@ def chart(path):
     d.line((60, y0, W - 40, y0), fill=(222, 224, 227), width=2)
     im.save(path)
 
-chart(f"{out}/Images/weekly-active.png")
+def note_id(index):
+    return f"d0c0{index:04d}-0000-4000-8000-{index:012d}"
+
+chart_path = f"Images/{note_id(0)}/weekly-active.png"
+os.makedirs(os.path.dirname(f"{out}/{chart_path}"), exist_ok=True)
+chart(f"{out}/{chart_path}")
 
 # ---------------------------------------------------------------- documents
 docs = []
@@ -136,7 +141,7 @@ def doc(title, body):
 doc("2026 Q4 产品规划", "".join([
     f'<callout emoji="🎯" background-color="light-blue" border-color="blue"><p><b>本季度目标</b>：把长文档编辑体验做到行业第一梯队，七日留存提升到 45%。</p></callout>',
     "<h1>一、背景</h1>", p(), p(),
-    '<img href="Images/weekly-active.png" width="680" caption="图 1 · 近 12 周活跃用户"/>',
+    f'<img href="{chart_path}" width="680" caption="图 1 · 近 12 周活跃用户"/>',
     "<h1>二、重点项目</h1>", table(5),
     "<h2>2.1 长文档性能</h2>", p(), ul(4),
     "<h2>2.2 表格与数据</h2>", p(), grid(),
@@ -174,12 +179,13 @@ doc("产品知识库 · 合订本（100 万字）", "".join(parts))
 
 notes = []
 t0 = int(time.time()) - 600
+stamp = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat()
 for i, (title, body) in enumerate(docs):
-    did = f"d0c0{i:04d}-0000-4000-8000-{i:012d}"
+    did = note_id(i)
     with open(f"{out}/Notes/{did}.xml", "w") as f:
         f.write(f"<title>{esc(title)}</title>\n{body}\n")
     t = t0 - i * 5400
-    notes.append({"id": did, "title": title, "filename": f"{did}.xml", "createdAt": t - 86400 * 3, "updatedAt": t})
+    notes.append({"id": did, "title": title, "filename": f"{did}.xml", "createdAt": stamp(t - 86400 * 3), "updatedAt": stamp(t)})
 with open(f"{out}/quiet.json", "w") as f:
-    json.dump({"version": 2, "folders": [], "notes": notes, "trash": []}, f, indent=2)
+    json.dump({"version": 4, "notes": notes, "trash": []}, f, indent=2)
 print(f"{len(docs)} docs; big doc {n:,} chars in {ch} chapters")

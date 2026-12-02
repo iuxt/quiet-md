@@ -18,41 +18,6 @@ impl Store {
             .with_context(|| format!("无法载入文档库清单 {}", path.display()))
     }
 
-    /// Publish converted metadata only after the backup and every new body are durable.
-    pub(super) fn upgrade_manifest(root: &Path, path: &Path) -> Result<()> {
-        let bytes = read_bounded(path, crate::manifest::MAX_BYTES as u64)?;
-        let Some(upgrade) = Manifest::upgrade(&bytes)? else { return Ok(()) };
-        let upgraded = serde_json::to_vec_pretty(&upgrade.manifest)?;
-        Manifest::check_size(upgraded.len())?;
-        let backup = crate::git::safe_path(root, ".quiet/manifest-v2.json")?;
-        let retry = match std::fs::read(&backup) {
-            Ok(previous) => {
-                anyhow::ensure!(previous == bytes, "旧清单备份已存在且内容不同");
-                true
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error.into()),
-        };
-        let mut pending = vec![];
-        for (relative, xml) in upgrade.bodies {
-            let body = crate::git::safe_path(root, &relative)?;
-            match body.symlink_metadata() {
-                Ok(meta) => anyhow::ensure!(retry && meta.is_file() && meta.len() == xml.len() as u64
-                    && std::fs::read(&body)? == xml.as_bytes(), "已存在相同 UUID 的文件，未覆盖：{relative}"),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => pending.push((body, xml)),
-                Err(error) => return Err(error.into()),
-            }
-        }
-        if !retry { write_atomic(&backup, &bytes)?; }
-        if !pending.is_empty() {
-            std::fs::create_dir_all(crate::git::safe_path(root, NOTES)?)?;
-            for (body, xml) in pending { write_atomic(&body, xml.as_bytes())?; }
-            #[cfg(unix)]
-            std::fs::File::open(root)?.sync_all()?;
-        }
-        write_atomic(path, &upgraded)
-    }
-
     pub(super) fn reload_virtual(&mut self) -> Result<()> {
         let path = crate::git::safe_path(&self.root, FILE)?;
         let reading = || format!("无法载入文档库清单 {}", path.display());
@@ -87,7 +52,7 @@ impl Store {
             .chain(original.trash.iter().map(|t| (&t.id, &t.extra))).collect();
         let deleted = trash.iter().map(|(id, t)| Deleted {
             id: id.clone(), title: t.meta.name.clone().unwrap_or_default(),
-            filename: Some(format!("{id}.{}", ext_of(&t.meta))), parent: t.meta.parent.clone(),
+            filename: format!("{id}.{}", ext_of(&t.meta)), parent: t.meta.parent.clone(),
             created: t.meta.created, modified: t.meta.modified, deleted: t.deleted, root: t.root.clone(),
             options: crate::manifest::Options::of(&t.meta),
             extra: extras.get(id).map(|e| (*e).clone()).unwrap_or_default(),
@@ -113,8 +78,6 @@ impl Store {
     pub(super) fn list_virtual(&mut self, locked: bool) -> Vec<Entry> {
         if locked && let Err(error) = self.adopt_virtual_notes() { self.warnings.push(format!("读取正文目录失败：{error}")); }
         let mut out = vec![]; let mut reparsed = false;
-        let mut drawings = HashSet::new();
-        let mut drawing_parents = HashSet::new();
         let mut ids: Vec<_> = self.index.keys().cloned().collect(); ids.sort();
         for id in ids {
             let meta = self.index[&id].clone();
@@ -122,35 +85,32 @@ impl Store {
             let stamp = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
             let parsed = self.parsed.get(&id).filter(|c| stamp == Some((c.0, c.1))).map(|c| c.2.clone())
                 .or_else(|| std::fs::read_to_string(&path).ok().and_then(|text| {
-                    let parsed = if meta.markdown && (crate::markdown::is_excalidraw_path(&path) || crate::markdown::is_obsidian_drawing(&text)) {
-                        Parsed { drawing: true, ..Default::default() }
-                    } else {
-                        let doc = self.parse_doc(&id, &text).ok()?;
-                        Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: doc.plain_text().into(), reminders: doc.reminders(), links: doc.doc_links(), drawing: false }
-                    };
+                    let doc = self.parse_doc(&id, &text).ok()?;
+                    let parsed = Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: doc.plain_text().into(), reminders: doc.reminders(), links: doc.doc_links() };
                     if let Some((time, len)) = stamp { self.parsed.insert(id.clone(), (time, len, parsed.clone())); reparsed = true; }
                     Some(parsed)
                 })).unwrap_or_default();
-            if parsed.drawing {
-                if let Some(parent) = meta.parent { drawing_parents.insert(parent); }
-                drawings.insert(id);
-                continue;
-            }
             if meta.local() && stamp.is_none() { continue }
             let title = if meta.local() { self.markdown_title(&id) } else { meta.name.clone().unwrap_or(parsed.title) };
             out.push(Entry { id, meta, title, icon: parsed.icon, body: parsed.body, reminders: parsed.reminders, links: parsed.links });
         }
         let cached = self.parsed.len();
-        let seen: HashSet<_> = out.iter().map(|e| e.id.as_str()).chain(drawings.iter().map(String::as_str)).collect();
+        let seen: HashSet<_> = out.iter().map(|e| e.id.as_str()).collect();
         self.parsed.retain(|id, _| seen.contains(id.as_str()));
         if reparsed || self.parsed.len() != cached { let _ = self.save_parsed(); }
-        let visible_parents: HashSet<_> = out.iter().filter_map(|e| e.meta.parent.clone()).collect();
-        out.retain(|e| !drawing_parents.contains(&e.id) || !e.title.eq_ignore_ascii_case("Excalidraw")
-            || !e.body.trim().is_empty() || visible_parents.contains(&e.id)
-            || !self.load(&e.id).is_ok_and(|doc| doc.icon.is_none() && doc.cover.is_none() && doc.blocks.iter().all(|b| {
-                matches!(b.kind, crate::model::BlockKind::Text) && b.text.is_empty() && b.children.is_empty()
-            })));
         out
+    }
+
+    pub(super) fn normalize_adopted_body(&self, id: &str, text: &str, markdown: bool) -> Result<Option<String>> {
+        let notes = self.root.join(NOTES);
+        let doc = if markdown { crate::markdown::parse_file(text, "", Some(&notes)) } else { docxml::parse(text)? };
+        let std::borrow::Cow::Owned(doc) = assets::normalize_assets(&self.root, id, &doc, markdown, false)? else { return Ok(None) };
+        if !markdown { return Ok(Some(docxml::serialize(&doc))); }
+        let front = crate::markdown::front_matter(text.trim_start_matches('\u{feff}')).0;
+        let written = crate::markdown::write_file_with(&doc, front, &crate::markdown::Options {
+            library_root: Some(&self.root), base: Some(&notes), relative_from: Some(NOTES), original: Some(text), ..Default::default()
+        }).text;
+        Ok(Some(if text.starts_with('\u{feff}') { format!("\u{feff}{written}") } else { written }))
     }
 
     fn adopt_virtual_notes(&mut self) -> Result<()> {
@@ -172,7 +132,7 @@ impl Store {
             std::fs::remove_file(&journal)?;
         }
         let mut known: HashSet<_> = self.index.values().filter(|m| !m.local()).map(|m| m.rel.clone())
-            .chain(self.manifest.trash.iter().filter_map(|t| t.body_rel())).collect();
+            .chain(self.manifest.trash.iter().map(Deleted::body_rel)).collect();
         for entry in std::fs::read_dir(self.root.join(NOTES))? {
             let entry = entry?;
             anyhow::ensure!(!entry.file_type()?.is_symlink(), "正文文件不能使用符号链接");
@@ -187,6 +147,9 @@ impl Store {
             if markdown && (crate::markdown::is_excalidraw_path(&entry.path()) || crate::markdown::is_obsidian_drawing(&text)) { continue }
             let title = if markdown { stem } else { docxml::parse(&text)?.title.text };
             let rel = format!("{NOTES}/{id}.{}", if markdown { "md" } else { "xml" });
+            if let Some(normalized) = self.normalize_adopted_body(&id, &text, markdown)? {
+                write_atomic(&entry.path(), normalized.as_bytes())?;
+            }
             if rel != format!("{NOTES}/{name}") {
                 let to = self.uuid_rel(NOTES, &id, if markdown { "md" } else { "xml" })?;
                 let pending = Adoption { source: format!("{NOTES}/{name}"), destination: rel.clone(), id: id.clone() };
@@ -247,32 +210,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn previously_imported_excalidraw_sources_remain_available_only_as_embeds() {
-        let root = std::env::temp_dir().join(format!("quiet-embedded-drawing-{}", uuid::Uuid::new_v4()));
-        let mut store = Store::open_at(root.clone()).unwrap();
-        let folder = store.create_from_in(&Document { title: crate::model::RichText::plain("Excalidraw"), ..Default::default() }, None).unwrap();
-        let source = crate::markdown::parse_file("source", "Sketch.excalidraw", None);
-        let source_id = store.create_markdown_in(&source, "---\nexcalidraw-plugin: parsed\n---\n\n", Some(&folder)).unwrap();
-        let note = crate::markdown::parse_file("![[Excalidraw/Sketch.excalidraw]]", "Note", None);
-        let note_id = store.create_markdown(&note, "").unwrap();
-        let manifest = std::fs::read(root.join(FILE)).unwrap();
-        let source_path = store.path(&source_id);
-        let before = std::fs::read(&source_path).unwrap();
-        drop(store);
-        for _ in 0..2 {
-            let mut reopened = Store::open_at(root.clone()).unwrap();
-            let listed = reopened.list();
-            assert_eq!(listed.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [note_id.as_str()]);
-            assert!(reopened.load(&source_id).is_err());
-            let loaded = reopened.load(&note_id).unwrap();
-            assert!(matches!(&loaded.blocks[0].kind, crate::model::BlockKind::Drawing(d) if d.source == format!("Notes/{source_id}.md")));
-        }
-        assert_eq!(std::fs::read(&source_path).unwrap(), before);
-        assert_eq!(std::fs::read(root.join(FILE)).unwrap(), manifest);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     #[test]
     fn interrupted_adoption_restores_original_markdown_title() {
         let root = std::env::temp_dir().join(format!("quiet-adoption-{}", uuid::Uuid::new_v4()));

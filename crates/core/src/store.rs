@@ -17,6 +17,9 @@ pub(crate) use layout::resolve_path;
 use layout::{parent_rel, join_rel};
 use crate::manifest::{FILE, Manifest, NOTES};
 #[path = "git_store.rs"] mod git_store;
+#[path = "assets.rs"] mod assets;
+pub use assets::{copy_attachment, linked_asset_path, markdown_asset_dir, write_image};
+pub(crate) use assets::{absolute_asset_suffix, explicit_owner, relative_asset_path};
 #[path = "virtual_store.rs"] mod virtual_store;
 #[cfg(test)] #[path = "virtual_tests.rs"] mod virtual_tests;
 
@@ -188,7 +191,7 @@ impl Settings {
     pub fn set_history_limit(&mut self, n: u32) { self.history_limit = Some(crate::versions::clamp_limit(n)); }
 }
 
-/// A document in the 回收站, as kept in quiet.json (legacy: `.quiet/trash/index.json`).
+/// A document in the 回收站, as kept in quiet.json.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Trashed {
     pub meta: Meta,
@@ -254,7 +257,7 @@ struct ManifestCache { bytes: Vec<u8>, manifest: Arc<Manifest> }
 
 /// The parts of an `Entry` that come from the document file.
 #[derive(Clone, Default)]
-struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, reminders: Vec<crate::model::InlineReminder>, links: Vec<crate::model::DocLink>, drawing: bool }
+struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, reminders: Vec<crate::model::InlineReminder>, links: Vec<crate::model::DocLink> }
 
 /// `Store::parsed` kept between launches (#170): reading every document again
 /// on launch took ~0.45 s a file on Windows, where each read is scanned. By
@@ -262,7 +265,7 @@ struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, 
 /// are this machine's mtimes, so it lives in the cache folder, not in the
 /// (possibly synced) library. Bump `PARSED_CACHE` when what `list` takes from
 /// a file changes; a release discards it anyway.
-const PARSED_CACHE: u32 = 3;
+const PARSED_CACHE: u32 = 4;
 
 #[derive(Clone, Default)]
 struct ParsedDisk { generation: Option<String>, stamps: HashMap<String, (std::time::SystemTime, u64)>, deltas: HashSet<PathBuf> }
@@ -282,7 +285,6 @@ struct CachedDoc {
     body: String,
     reminders: Vec<(i64, i64, bool, bool)>,
     links: Vec<(String, usize, Vec<(String, Option<String>)>)>,
-    drawing: bool,
 }
 
 fn parsed_cache_version() -> String { format!("{}-{PARSED_CACHE}", env!("CARGO_PKG_VERSION")) }
@@ -512,12 +514,7 @@ impl Store {
 
     /// Recognize library directories so an unsupported format can be reported.
     pub fn is_library(dir: &Path) -> bool {
-        dir.join(FILE).symlink_metadata().is_ok() || Self::has_legacy_metadata(dir)
-    }
-
-    fn has_legacy_metadata(dir: &Path) -> bool {
-        dir.join(".quiet/index.json").symlink_metadata().is_ok()
-            || (dir.join("index.json").is_file() && dir.join("docs").is_dir())
+        dir.join(FILE).symlink_metadata().is_ok()
     }
 
     /// The pointer to a library outside Documents; per user, never synced.
@@ -542,50 +539,22 @@ impl Store {
     }
 
     /// A new drawing gets its own source path; later edits update that file.
-    pub fn save_drawing(root: &Path, source: &[u8], width: u32, height: u32) -> Result<crate::model::Drawing> {
+    pub fn save_drawing(root: &Path, id: &str, source: &[u8], width: u32, height: u32) -> Result<crate::model::Drawing> {
+        let name = format!("{}.excalidraw", uuid::Uuid::new_v4());
+        let (path, file) = assets::asset_file(root, DRAWING, id, &name)?;
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        write_atomic(&file, source)?;
+        Ok(crate::model::Drawing { source: path, preview: String::new(), width, height })
+    }
+
+    pub fn update_drawing(root: &Path, id: &str, path: &str, previous: &crate::git::Pointer, source: &[u8], width: u32, height: u32) -> Result<crate::model::Drawing> {
         let _lock = Self::lock(root)?;
-        let id = uuid::Uuid::new_v4();
-        Self::write_drawing(root, &format!("{DRAWING}/{id}.excalidraw"), source, width, height, None)
-    }
-
-    pub fn save_imported_drawing(&mut self, source: &[u8], width: u32, height: u32) -> Result<crate::model::Drawing> {
-        let _lock = self.begin_write()?;
-        let id = uuid::Uuid::new_v4();
-        Self::write_drawing(&self.root, &format!("{DRAWING}/{id}.excalidraw"), source, width, height, None)
-    }
-
-    pub fn update_drawing(root: &Path, path: &str, previous: &crate::git::Pointer, source: &[u8], width: u32, height: u32) -> Result<crate::model::Drawing> {
-        let _lock = Self::lock(root)?;
-        Self::write_drawing(root, path, source, width, height, Some(previous))
-    }
-
-    /// Copied blocks need independent source files now that edits overwrite them.
-    pub fn copy_drawings(root: &Path, blocks: &mut [crate::model::Block]) -> Result<()> {
-        use crate::model::BlockKind;
-        for block in blocks {
-            match &mut block.kind {
-                BlockKind::Drawing(drawing) => {
-                    let bytes = read_drawing_asset(root, &drawing.source, EXPORT_FILE_LIMIT)?;
-                    drawing.source = Self::save_drawing(root, &bytes, drawing.width, drawing.height)?.source;
-                }
-                BlockKind::Table(table) => for cell in table.rows.iter_mut().flatten() { Self::copy_drawings(root, &mut cell.blocks)?; },
-                _ => {}
-            }
-            Self::copy_drawings(root, &mut block.children)?;
+        let current = read_drawing_asset(root, path, EXPORT_FILE_LIMIT).context("drawing changed on disk")?;
+        anyhow::ensure!(crate::git::Pointer::of(&current) == *previous, "drawing changed on disk");
+        if !assets::owned_asset_path(path, DRAWING, id) || !path.ends_with(".excalidraw") {
+            return Self::save_drawing(root, id, source, width, height);
         }
-        Ok(())
-    }
-
-    fn write_drawing(root: &Path, path: &str, source: &[u8], width: u32, height: u32, previous: Option<&crate::git::Pointer>) -> Result<crate::model::Drawing> {
-        let (dir, name) = path.split_once('/').context("invalid drawing path")?;
-        anyhow::ensure!(dir == DRAWING && !name.contains('/') && name.ends_with(".excalidraw"), "invalid drawing path");
         let file = crate::git::safe_path(root, path)?;
-        if let Some(previous) = previous {
-            let current = read_bounded(&file, previous.size).context("drawing changed on disk")?;
-            anyhow::ensure!(crate::git::Pointer::of(&current) == *previous, "drawing changed on disk");
-        } else {
-            std::fs::create_dir_all(file.parent().unwrap())?;
-        }
         write_atomic(&file, source)?;
         Ok(crate::model::Drawing { source: path.to_string(), preview: String::new(), width, height })
     }
@@ -613,11 +582,11 @@ impl Store {
         let manifest = crate::git::safe_path(root, FILE)?;
         if let Err(e) = manifest.symlink_metadata() {
             if e.kind() != std::io::ErrorKind::NotFound { return Err(e.into()); }
-            let existing = [NOTES, IMAGE, FILES, DRAWING].iter().any(|p| root.join(p).symlink_metadata().is_ok());
-            anyhow::ensure!(!existing && !Self::has_legacy_metadata(root), "缺少文档库清单 quiet.json");
+            // A missing manifest must not initialize over existing library data.
+            let existing = [NOTES, IMAGE, FILES, DRAWING, ".quiet/index.json", "index.json"].iter()
+                .any(|p| root.join(p).symlink_metadata().is_ok());
+            anyhow::ensure!(!existing, "缺少文档库清单 quiet.json");
             save_json(&manifest, &Manifest::default())?;
-        } else {
-            Self::upgrade_manifest(root, &manifest).with_context(|| format!("无法载入文档库清单 {}", manifest.display()))?;
         }
         Ok(lock)
     }
@@ -771,9 +740,6 @@ impl Store {
         let base = self.markdown_base(id);
         let mut doc = crate::markdown::parse_file(text, &self.markdown_title(id), base.as_deref());
         if !self.index.get(id).is_some_and(Meta::local) {
-            if text.contains("![[") || text.contains("!\\[\\[") {
-                crate::markdown::wiki_embeds(&mut doc.blocks, &mut |name, width| self.imported_drawing_embed(name, width));
-            }
             let mut paths = HashMap::new();
             for src in doc.asset_sources() {
                 if let Ok(rel) = Path::new(&src).strip_prefix(&self.root)
@@ -785,25 +751,8 @@ impl Store {
         }
         // Images a Markdown file carries inline (#133) become assets, so the
         // page shows them and an export writes them like any other picture.
-        crate::data_images::absorb(&mut doc.blocks, &self.root);
+        crate::data_images::absorb(&mut doc.blocks, &self.root, id);
         Ok(doc)
-    }
-
-    /// Recover a wiki embed from an earlier import that copied the scene as a Markdown note.
-    fn imported_drawing_embed(&self, name: &str, width: Option<f32>) -> Option<crate::model::BlockKind> {
-        let (folder, file) = name.rsplit_once('/').map_or((None, name), |(dir, file)| (Some(dir), file));
-        let title = file.strip_suffix(".md").unwrap_or(file);
-        let mut sources = self.index.iter().filter(|(id, meta)| {
-            meta.markdown && !meta.local() && meta.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(title)
-                || n.strip_suffix(".excalidraw").is_some_and(|n| n.eq_ignore_ascii_case(title)))
-                && folder.is_none_or(|dir| meta.parent.as_ref().and_then(|p| self.index.get(p)).and_then(|m| m.name.as_deref())
-                    .is_some_and(|parent| dir.rsplit('/').next().is_some_and(|part| parent.eq_ignore_ascii_case(part))))
-                && self.parsed.get(*id).map_or_else(|| crate::markdown::is_drawing_file(&self.path(id)), |(_, _, p)| p.drawing)
-        });
-        let (_, source) = sources.next()?;
-        if sources.next().is_some() { return None }
-        let width = width.map_or(960, |w| (w.clamp(16., 640.) * 2.) as u32);
-        Some(crate::model::BlockKind::Drawing(crate::model::Drawing { source: source.rel.clone(), preview: String::new(), width, height: width * 9 / 16 }))
     }
 
     /// `doc` as `id`'s file contents; a Markdown file keeps the front matter it has on disk.
@@ -958,7 +907,7 @@ impl Store {
             let Some(d) = docs.remove(&self.path(&id)) else { continue };
             let reminders = d.reminders.into_iter().map(|(expire, notify, should_notify, whole_day)| crate::model::InlineReminder { expire, notify, should_notify, whole_day }).collect();
             let links = d.links.into_iter().map(|(target, block, line)| crate::model::DocLink { target, block, line }).collect();
-            self.parsed.insert(id, (d.modified, d.len, Parsed { title: d.title, icon: d.icon, body: d.body.into(), reminders, links, drawing: d.drawing }));
+            self.parsed.insert(id, (d.modified, d.len, Parsed { title: d.title, icon: d.icon, body: d.body.into(), reminders, links }));
         }
         self.parsed_disk.stamps = self.parsed.iter().map(|(id, (time, len, _))| (id.clone(), (*time, *len))).collect();
     }
@@ -966,7 +915,7 @@ impl Store {
     fn cached_doc(time: std::time::SystemTime, len: u64, p: &Parsed) -> CachedDoc {
         CachedDoc { modified: time, len, title: p.title.clone(), icon: p.icon.clone(), body: p.body.to_string(),
             reminders: p.reminders.iter().map(|r| (r.expire, r.notify, r.should_notify, r.whole_day)).collect(),
-            links: p.links.iter().map(|l| (l.target.clone(), l.block, l.line.clone())).collect(), drawing: p.drawing }
+            links: p.links.iter().map(|l| (l.target.clone(), l.block, l.line.clone())).collect() }
     }
 
     fn save_parsed(&mut self) -> Result<()> {
@@ -1053,16 +1002,17 @@ impl Store {
     pub fn forget_loaded(&self, id: &str) { self.loaded.borrow_mut().remove(id); self.loaded_titles.borrow_mut().remove(id); }
 
     pub fn save(&mut self, id: &str, doc: &Document) -> Result<Meta> {
-        let _lock = self.begin_write()?;
-        self.save_now(id, doc)
+        Ok(self.save_for_edit(id, doc)?.0)
     }
 
-    /// `save` for callers that already hold the write lock. A new id becomes a
-    /// DocxXML file in Notes/, named by its UUID.
-    fn save_now(&mut self, id: &str, doc: &Document) -> Result<Meta> { self.save_in(id, doc, None) }
+    /// Return the saved document when its asset references were rewritten.
+    pub fn save_for_edit(&mut self, id: &str, doc: &Document) -> Result<(Meta, Option<Document>)> {
+        let _lock = self.begin_write()?;
+        self.save_in(id, doc, None)
+    }
 
-    /// `save_now`, a new document under `parent`.
-    fn save_in(&mut self, id: &str, doc: &Document, parent: Option<&str>) -> Result<Meta> {
+    /// Save under the write lock. A new id becomes a DocxXML file in Notes/.
+    fn save_in(&mut self, id: &str, doc: &Document, parent: Option<&str>) -> Result<(Meta, Option<Document>)> {
         anyhow::ensure!(!self.trash.contains_key(id), "回收站文档恢复后才能编辑");
         let new = !self.index.contains_key(id);
         if new {
@@ -1076,7 +1026,7 @@ impl Store {
         r
     }
 
-    fn write_doc(&mut self, id: &str, doc: &Document, restoring: bool) -> Result<Meta> {
+    fn write_doc(&mut self, id: &str, doc: &Document, restoring: bool) -> Result<(Meta, Option<Document>)> {
         if let Some(meta) = self.index.get(id).filter(|m| !m.local())
             && let Some(expected) = self.loaded_titles.borrow().get(id) {
             let current = meta.name.as_deref().unwrap_or_default();
@@ -1084,6 +1034,8 @@ impl Store {
         }
         let disk = std::fs::read_to_string(self.path(id));
         let disk = if restoring { Some(disk?) } else { disk.ok() };
+        let owned = self.with_owned_assets(id, doc)?;
+        let doc = owned.as_ref();
         let (xml, copies) = self.serialize_with_copies(id, doc, disk.as_deref());
         if let Some(previous) = self.loaded.borrow().get(id) {
             let disk = disk.as_deref().ok_or_else(|| anyhow::anyhow!("无法读取文档"))?;
@@ -1123,8 +1075,9 @@ impl Store {
         }
         self.loaded.borrow_mut().insert(id.to_string(), if same { disk.unwrap_or(xml) } else { xml }.into());
         let title = doc.title.text.trim().to_string();
+        let owned = match owned { std::borrow::Cow::Owned(doc) => Some(doc), std::borrow::Cow::Borrowed(_) => None };
         if same && title == self.markdown_title(id) {
-            return self.index.get(id).cloned().ok_or_else(|| anyhow::anyhow!("文档不存在"));
+            return Ok((self.index.get(id).cloned().context("文档不存在")?, owned));
         }
         let changed = if self.is_markdown(id) { title != self.markdown_title(id) } else { true };
         if changed && !(self.is_markdown(id) && title.is_empty()) && let Err(e) = self.follow_title(id, &title) {
@@ -1139,7 +1092,7 @@ impl Store {
             crate::versions::prune(&self.history_base(), id, &backup, self.settings().history_limit());
         }
         if let Some(title) = &m.name { self.loaded_titles.borrow_mut().insert(id.to_string(), title.clone()); }
-        Ok(m)
+        Ok((m, owned))
     }
 
     pub fn create(&mut self) -> Result<(String, Document)> {
@@ -1169,16 +1122,29 @@ impl Store {
     /// `create_markdown` under `parent`, like `create_from_in`.
     pub fn create_markdown_in(&mut self, doc: &Document, front: &str, parent: Option<&str>) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
+        self.create_markdown_with_id(&id, doc, front, parent, None)?;
+        Ok(id)
+    }
+
+    /// Create a Markdown note whose import has prepared assets for this UUID.
+    pub fn create_markdown_with_id(&mut self, id: &str, doc: &Document, front: &str, parent: Option<&str>, source_dir: Option<&Path>) -> Result<()> {
         let _lock = self.begin_write()?;
         self.validate_parent(None, parent)?;
         let t = now();
-        let rel = self.uuid_rel(NOTES, &id, "md")?;
+        anyhow::ensure!(!self.index.contains_key(id) && !self.trash.contains_key(id), "文档 UUID 已存在");
+        let rel = self.uuid_rel(NOTES, id, "md")?;
         let order = self.new_child_order(parent)?;
-        self.index.insert(id.clone(), Meta { created: t, modified: t, rel, order, name: Some(doc.title.text.clone()), parent: parent.map(str::to_string), markdown: true, ..Default::default() });
-        let text = format!("{front}{}", self.serialize_doc(&id, doc, None));
-        if let Err(e) = self.write_file(&self.path(&id), text.as_bytes()).and_then(|_| self.save_index()) { self.index.remove(&id); return Err(e); }
-        self.record_file_change(&id, None);
-        Ok(id)
+        self.index.insert(id.to_string(), Meta { created: t, modified: t, rel, order, name: Some(doc.title.text.clone()), parent: parent.map(str::to_string), markdown: true, ..Default::default() });
+        let result = (|| {
+            let doc = assets::normalize_assets_at(&self.root, id, doc, true, false, source_dir)?;
+            let text = format!("{front}{}", self.serialize_doc(id, &doc, None));
+            let text = if crate::markdown::front_matter(front).1.trim().is_empty() { text }
+                else { self.normalize_adopted_body(id, &text, true)?.unwrap_or(text) };
+            self.write_file(&self.path(id), text.as_bytes()).and_then(|_| self.save_index())
+        })();
+        if let Err(e) = result { self.index.remove(id); return Err(e); }
+        self.record_file_change(id, None);
+        Ok(())
     }
 
     fn new_child_order(&self, parent: Option<&str>) -> Result<u64> {
@@ -1233,8 +1199,9 @@ impl Store {
     /// Size of the document on disk, plus the local images and files it references.
     pub fn size_of(&self, id: &str, doc: &Document) -> u64 {
         let mut n = std::fs::metadata(self.path(id)).map(|m| m.len()).unwrap_or(0);
-        for src in doc.asset_sources() {
-            if let Some(p) = image_path(&src) {
+        let mut seen = HashSet::new();
+        for src in doc.asset_sources().into_iter().chain(doc.cover.iter().map(|cover| cover.src.clone())) {
+            if let Some(p) = linked_asset_path(&self.root, &src).or_else(|| image_path_in(&self.root, &src)) && seen.insert(p.clone()) {
                 n += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
             }
         }
@@ -1348,7 +1315,15 @@ impl Store {
     /// `import` under `parent`.
     pub fn import_into(&mut self, path: &std::path::Path, parent: Option<&str>) -> Result<String> {
         let xml = std::fs::read_to_string(path)?;
-        self.create_from_in(&docxml::parse(&xml)?, parent)
+        let doc = docxml::parse(&xml)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let base = path.parent().map(|p| if p.ends_with(NOTES) { p.parent().unwrap_or(p) } else { p });
+        let _lock = self.begin_write()?;
+        self.validate_parent(None, parent)?;
+        let doc = assets::normalize_assets_at(&self.root, &id, &doc, false, false, base)?;
+        self.save_in(&id, &doc, parent)?;
+        self.record_file_change(&id, None);
+        Ok(id)
     }
 
     pub fn set_width(&mut self, id: &str, width: PageWidth) -> Result<()> {
@@ -1397,9 +1372,7 @@ impl Store {
 
     pub fn version_copy_document(&self, id: &str, name: &str) -> Result<Document> {
         if let Some(commit) = git_store::git_commit_name(name) { return self.git_version_document(id, commit, false) }
-        let mut doc = self.version_document(id, name)?;
-        Self::copy_drawings(&self.root, &mut doc.blocks)?;
-        Ok(doc)
+        self.version_document(id, name)
     }
 
     /// Diff a snapshot against a baseline. `None` is the document on disk
@@ -1429,8 +1402,8 @@ impl Store {
         anyhow::ensure!(self.index.contains_key(id), "文档不存在");
         let doc = if let Some(commit) = git_store::git_commit_name(name) { self.git_version_document(id, commit, false)? }
             else { self.version_document(id, name)? };
-        self.write_doc(id, &doc, true)?;
-        Ok(doc)
+        let (_, owned) = self.write_doc(id, &doc, true)?;
+        Ok(owned.unwrap_or(doc))
     }
 
     /// 手动保存版本: bypass the interval, still capped by the retention limit.
@@ -1501,7 +1474,7 @@ impl Store {
         }
         let mut doc = self.load(id)?;
         doc.title = crate::model::RichText::plain(title);
-        let meta = self.save_now(id, &doc)?;
+        let (meta, _) = self.save_in(id, &doc, None)?;
         self.record_file_change(id, before);
         Ok(meta)
     }

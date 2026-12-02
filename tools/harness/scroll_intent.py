@@ -25,8 +25,8 @@ def fixture(name, target, theme="craft"):
     (source / "Notes").mkdir(parents=True)
     (source / ".quiet").mkdir()
     (source / "quiet.json").write_text(json.dumps({
-        "version": 2, "folders": [], "trash": [],
-        "notes": [{"id": doc_id, "title": "Scroll intent regression", "filename": f"{doc_id}.xml", "createdAt": 1, "updatedAt": 1}],
+        "version": 4, "trash": [],
+        "notes": [{"id": doc_id, "title": "Scroll intent regression", "filename": f"{doc_id}.xml", "createdAt": "1970-01-01T00:00:01Z", "updatedAt": "1970-01-01T00:00:01Z"}],
     }))
     (source / ".quiet/preferences.json").write_text(json.dumps({
         "theme": theme, "appearance": "light", "english": True, "quick_hotkey": False,

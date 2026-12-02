@@ -10,6 +10,20 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
     svg().path(SharedString::from(format!("icons/{name}.svg"))).size(px(size)).flex_none().text_color(color)
 }
 
+pub(crate) fn reveal_file_label() -> &'static str {
+    use crate::settings::tr;
+    if cfg!(target_os = "macos") { tr("在访达中显示", "Show in Finder") }
+    else if cfg!(target_os = "windows") { tr("在文件资源管理器中显示", "Show in File Explorer") }
+    else { tr("在文件管理器中显示", "Show in File Manager") }
+}
+
+pub(crate) fn reveal_file(path: Option<&std::path::Path>, cx: &App) -> bool {
+    let Some(path) = path.filter(|p| p.is_file()) else { return false };
+    if crate::devtools::scripted() { eprintln!("reveal-file {}", path.display()); }
+    else { cx.reveal_path(path); }
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ToastKind {
     Success,
@@ -211,6 +225,14 @@ pub const MENU_ROW_H: f32 = 32.;
 pub const MENU_PAD_Y: f32 = 6.;
 /// How far a menu row sits in from the menu's sides.
 pub const MENU_INSET: f32 = 5.;
+
+/// Space for a menu label, its icon, and the insets of an icon row.
+pub(crate) fn icon_menu_width(label: &'static str, min: f32, window: &Window) -> Pixels {
+    let mut style = window.text_style();
+    style.font_family = theme::UI_FONT.into();
+    let width = window.text_system().shape_line(label.into(), px(13.), &[style.to_run(label.len())], None).width;
+    (width + px(52.)).max(px(min))
+}
 
 pub fn menu_row(id: impl Into<ElementId>, group: SharedString) -> Stateful<Div> {
     div()

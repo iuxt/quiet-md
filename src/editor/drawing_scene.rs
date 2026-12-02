@@ -517,7 +517,16 @@ impl DrawingScene {
 }
 
 pub(crate) fn source_bytes(root: &Path, source: &str) -> Result<Vec<u8>> {
+    decode_source(store::read_drawing_asset(root, source, MAX_SOURCE)?)
+}
+
+pub(super) fn source_for_edit(root: &Path, source: &str) -> Result<(Vec<u8>, fdl_core::git::Pointer)> {
     let bytes = store::read_drawing_asset(root, source, MAX_SOURCE)?;
+    let revision = fdl_core::git::Pointer::of(&bytes);
+    Ok((decode_source(bytes)?, revision))
+}
+
+fn decode_source(bytes: Vec<u8>) -> Result<Vec<u8>> {
     if let Ok(text) = std::str::from_utf8(&bytes) && crate::markdown::is_obsidian_drawing(text) {
         return obsidian_source(text);
     }

@@ -20,8 +20,8 @@ body = "<title>Git regression</title>\n<p>Keep this body.</p>\n"
 (source / "Notes").mkdir()
 (source / f"Notes/{doc_id}.xml").write_text(body)
 (source / "quiet.json").write_text(json.dumps({
-    "version": 3, "trash": [],
-    "notes": [{"id": doc_id, "title": "Git regression", "filename": f"{doc_id}.xml", "createdAt": 1, "updatedAt": 1}],
+    "version": 4, "trash": [],
+    "notes": [{"id": doc_id, "title": "Git regression", "filename": f"{doc_id}.xml", "createdAt": "1970-01-01T00:00:01Z", "updatedAt": "1970-01-01T00:00:01Z"}],
 }))
 (source / ".quiet/preferences.json").write_text(json.dumps({
     "appearance": "light", "english": True, "quick_hotkey": False,

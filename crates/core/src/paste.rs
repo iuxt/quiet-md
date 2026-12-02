@@ -1532,7 +1532,7 @@ fn link_at(s: &str, local_links: bool) -> Option<(&str, &str, usize)> {
     let end = inner.find(')')?;
     let target = inner[..end].trim();
     let url = target.split_whitespace().next().unwrap_or("").trim_matches(['<', '>']);
-    if url.is_empty() || !(local_links || link_ok(url) || url.starts_with("www.")) {
+    if url.is_empty() || !(local_links || link_ok(url) || url.starts_with("www.") || crate::store::markdown_asset_dir(url).is_some()) {
         return None;
     }
     Some((&s[1..close], url, close + 1 + 1 + end + 1))
