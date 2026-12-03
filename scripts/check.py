@@ -21,7 +21,8 @@ source = Path("shared-mock/guides/assets")
 sample_library = Path("shared-mock/library")
 asset_sources = set()
 for note in (sample_library / "Notes").glob("*.xml"):
-    for path in re.findall(r'\b(?:path|src|preview|cover)="((?:Images|Files|Drawings)/[^"]+)"', note.read_text()):
+    xml = note.read_text(encoding="utf-8")
+    for path in re.findall(r'\b(?:path|src|preview|cover)="((?:Images|Files|Drawings)/[^"]+)"', xml):
         _, owner, name = path.split("/", 2)
         assert owner == note.stem, f"Sample asset belongs to a different note: {path}"
         asset = Path("assets") / name if name.startswith("covers/") else source / name
