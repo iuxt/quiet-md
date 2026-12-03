@@ -2,15 +2,20 @@
 mod block;
 mod text;
 
-use crate::{app::{View, Workspace}, git::Action, model::{Block, BlockId}, settings::tr, theme::{self, Theme}, ui::{self, TipExt}};
-use fdl_core::{diff::{DiffChange, Kind}, git::{Change, ChangePreview, LibraryRepo, Status}, manifest::NOTES, store::{DRAWING, FILES, IMAGE, Store}};
+use crate::{app::{View, Workspace}, git::{Action, GitPanel}, model::{Block, BlockId}, settings::tr, theme::{self, Theme}, ui::{self, TipExt}};
+use fdl_core::{diff::{DiffChange, Kind}, git::{Change, ChangePreview, LibraryRepo, SourceDiff, Status}, manifest::NOTES, store::{DRAWING, FILES, IMAGE, Store}};
 use gpui::{prelude::FluentBuilder, *};
-use std::{cell::Cell, collections::{BTreeMap, HashMap}, rc::Rc};
+use std::{cell::Cell, collections::{BTreeMap, HashMap}, rc::Rc, sync::Arc};
 
 type EquationNumbers = HashMap<BlockId, u32>;
 
 pub(super) struct GitPreview {
-    from_index: bool, binary: bool, drawing: Option<[Option<String>; 2]>, text: DiffRows, source: Option<DiffRows>, formatted: Option<DiffRows>,
+    from_index: bool, binary: bool, drawing: Option<[Option<String>; 2]>, text: DiffRows, source: Option<XmlRows<DiffRows>>, formatted: Option<DiffRows>,
+}
+
+enum XmlRows<T> {
+    Pending(Arc<SourceDiff>),
+    Ready(T),
 }
 
 struct DiffRows {
@@ -22,31 +27,43 @@ struct DiffRow { kind: Kind, number: usize, content: DiffContent }
 enum DiffContent { Text(SharedString), Block(Box<Block>) }
 
 struct GitPreviewData {
-    from_index: bool, binary: bool, drawing: Option<[Option<String>; 2]>, text: Vec<DiffRow>, source: Option<Vec<DiffRow>>,
+    from_index: bool, binary: bool, drawing: Option<[Option<String>; 2]>, text: Vec<DiffRow>, source: Option<XmlRows<Vec<DiffRow>>>,
     formatted: Option<Vec<DiffRow>>, eqnos: EquationNumbers,
 }
 
+fn text_rows(lines: Vec<DiffChange<String>>) -> Vec<DiffRow> {
+    lines.into_iter().map(|DiffChange { kind, number, content }| {
+        DiffRow { kind, number, content: DiffContent::Text(content.into()) }
+    }).collect()
+}
+
 impl GitPreviewData {
-    fn new(preview: ChangePreview) -> Self {
-        let text = |lines: Vec<DiffChange<String>>| lines.into_iter().map(|DiffChange { kind, number, content }| {
-            DiffRow { kind, number, content: DiffContent::Text(content.into()) }
-        }).collect();
+    fn new(preview: ChangePreview) -> anyhow::Result<Self> {
         let mut eqnos = EquationNumbers::new();
-        let formatted = preview.formatted.map(|diff| {
+        let formatted: Option<Vec<_>> = preview.formatted.map(|diff| {
             eqnos = crate::editor::equation_numbers(&diff.old);
             eqnos.extend(crate::editor::equation_numbers(&diff.new));
             diff.into_rows().map(|DiffChange { kind, number, content }| {
                 DiffRow { kind, number, content: DiffContent::Block(Box::new(content)) }
             }).collect()
         });
-        Self { from_index: preview.from_index, binary: preview.binary, drawing: preview.drawing, text: text(preview.lines), source: preview.source.map(text), formatted, eqnos }
+        // An empty body needs the exact source result for the formatting-only hint.
+        let source = match preview.source {
+            Some(s) if formatted.as_ref().is_none_or(Vec::is_empty) && preview.lines.is_empty() => Some(XmlRows::Ready(text_rows(s.lines()?))),
+            Some(s) => Some(XmlRows::Pending(Arc::new(s))),
+            None => None,
+        };
+        Ok(Self { from_index: preview.from_index, binary: preview.binary, drawing: preview.drawing, text: text_rows(preview.lines), source, formatted, eqnos })
     }
 }
 
 impl GitPreview {
     fn new(data: GitPreviewData) -> Self {
         Self { from_index: data.from_index, binary: data.binary, drawing: data.drawing, text: DiffRows::new(data.text, Default::default()),
-            source: data.source.map(|rows| DiffRows::new(rows, Default::default())),
+            source: data.source.map(|s| match s {
+                XmlRows::Pending(s) => XmlRows::Pending(s),
+                XmlRows::Ready(rows) => XmlRows::Ready(DiffRows::new(rows, Default::default())),
+            }),
             formatted: data.formatted.map(|rows| DiffRows::new(rows, data.eqnos)) }
     }
 }
@@ -66,18 +83,25 @@ impl DiffRows {
     fn render(&self) -> impl IntoElement {
         let rows = self.rows.clone(); let eqnos = self.eqnos.clone();
         let number_width = self.number_width;
-        let state = self.state.clone();
-        let offset = Cell::new(state.estimated_scroll_metrics().0);
-        div().flex_1().min_h_0()
-            .child(list(self.state.clone(), move |i, _, _| rows[i].render(number_width, &eqnos)).size_full().pb(px(20.)))
-            .on_scroll_wheel(move |event, window, cx| {
-                // Unmeasured rows have no exact height yet; large swipes and
-                // returning to the top after a resize still need to reach them.
-                let y = (offset.get() - event.delta.pixel_delta(px(20.)).y).max(px(0.));
-                offset.set(y); state.scroll_to_estimated_offset(y);
-                cx.stop_propagation(); window.refresh();
-            })
+        scrolling_list(&self.state, list(self.state.clone(), move |i, _, _| rows[i].render(number_width, &eqnos)).size_full().pb(px(20.)))
     }
+}
+
+fn scrolling_list(state: &ListState, content: impl IntoElement) -> Div {
+    let state = state.clone();
+    // Refreshes can reset all measured heights while retaining a deep scroll
+    // position. Capture the offset after layout and before GPUI handles the wheel.
+    let offset = Rc::new(Cell::new(px(0.)));
+    let (measured, scroll) = (offset.clone(), state.clone());
+    div().flex_1().min_h_0().child(content)
+        .on_children_prepainted(move |_, _, _| measured.set(scroll.estimated_scroll_metrics().0))
+        .on_scroll_wheel(move |event, window, cx| {
+            // Unmeasured rows have no exact height yet; large swipes and
+            // returning to the top after a resize still need to reach them.
+            let y = (offset.get() - event.delta.pixel_delta(px(20.)).y).max(px(0.));
+            offset.set(y); state.scroll_to_estimated_offset(y);
+            cx.stop_propagation(); window.refresh();
+        })
 }
 
 impl DiffRow {
@@ -186,11 +210,60 @@ fn drawing_comparison(sides: &[Option<String>; 2], from_index: bool) -> impl Int
     div().id("git-drawing-comparison").flex_1().min_h_0().overflow_y_scroll().px(px(18.)).pb(px(20.)).child(cards)
 }
 
+// Lay out five rows together so fractional line heights round at the same
+// positions as in the original continuous list, including on Retina displays.
+const FILES_PER_ITEM: usize = 5;
+
+struct FileRow { change: Change, title: String, detail: String, name: String }
+
+pub(super) struct GitFiles {
+    lang: crate::settings::Lang, rows: Vec<FileRow>, by_path: HashMap<String, usize>, staged: usize, unstaged: bool,
+}
+
+impl GitFiles {
+    pub(super) fn new(status: Option<&Status>) -> Rc<Self> {
+        let mut files = Self { lang: crate::settings::lang(), rows: vec![], by_path: HashMap::new(), staged: 0, unstaged: false };
+        if let Some(status) = status {
+            for (change, title, detail) in labels(status) {
+                files.staged += usize::from(change.staged);
+                files.unstaged |= change.unstaged;
+                files.by_path.insert(change.path.clone(), files.rows.len());
+                let name = format!("{title} · {detail}");
+                files.rows.push(FileRow { change: change.clone(), title, detail, name });
+            }
+        }
+        Rc::new(files)
+    }
+
+    fn name(&self, path: &str) -> Option<String> {
+        self.by_path.get(path).map(|&i| self.rows[i].name.clone())
+    }
+}
+
+impl GitPanel {
+    pub(super) fn set_status(&mut self, status: Option<Status>) {
+        self.files = GitFiles::new(status.as_ref());
+        let top = self.file_scroll.logical_scroll_top();
+        self.file_scroll.reset(self.files.rows.len().div_ceil(FILES_PER_ITEM));
+        self.file_scroll.scroll_to(top);
+        self.status = status;
+    }
+
+    pub(super) fn clear_preview(&mut self) {
+        // Dropping the task cancels queued work. The lock bounds synchronous
+        // Git/diff work already in progress to one job per panel.
+        self.preview_task = None;
+        // Only the panel owns a strong reference. Replacing it invalidates all workers.
+        self.request = Arc::new(());
+        self.preview = None;
+        self.loading = false;
+        self.source = false;
+    }
+}
+
 impl Workspace {
     pub(crate) fn git_change_label(&self, path: &str) -> String {
-        self.git.as_ref().and_then(|p| p.status.as_ref()).and_then(|s| {
-            labels(s).find(|(c, _, _)| c.path == path).map(|(_, title, detail)| format!("{title} · {detail}"))
-        }).unwrap_or_else(|| tr("文件", "File").to_string())
+        self.git.as_ref().and_then(|p| p.files.name(path)).unwrap_or_else(|| tr("文件", "File").to_string())
     }
 
     pub(crate) fn open_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -202,17 +275,20 @@ impl Workspace {
     pub(crate) fn select_git_change(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         self.init_git_panel(cx);
         let p = self.git.as_mut().unwrap();
-        p.request += 1;
-        let request = p.request;
-        p.selected = Some(path.clone()); p.preview = None; p.loading = true; p.source = false;
+        p.clear_preview();
+        let request = Arc::downgrade(&p.request);
+        let lock = p.preview_lock.clone();
+        let pending = request.clone();
+        p.selected = Some(path.clone()); p.loading = true;
         let root = Store::root_dir();
         let task = cx.background_executor().spawn(async move {
-            LibraryRepo::open(&root).and_then(|r| r.change_preview(&path)).map(GitPreviewData::new).map_err(|e| format!("{e:#}"))
+            let _guard = lock.lock().await;
+            LibraryRepo::open(&root).and_then(|r| r.change_preview_while(&path, || pending.strong_count() != 0)).and_then(GitPreviewData::new).map_err(|e| format!("{e:#}"))
         });
-        cx.spawn_in(window, async move |this, cx| {
+        p.preview_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |w, cx| {
-                let Some(p) = w.git.as_mut().filter(|p| p.request == request) else { return };
+                let Some(p) = w.git.as_mut().filter(|_| request.strong_count() != 0) else { return };
                 p.loading = false;
                 match result {
                     Ok(preview) => p.preview = Some(GitPreview::new(preview)),
@@ -220,76 +296,119 @@ impl Workspace {
                 }
                 cx.notify();
             });
-        }).detach();
+        }));
         cx.notify();
     }
 
-    pub(crate) fn render_git(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn toggle_git_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.git.as_mut() else { return };
+        p.source = !p.source;
+        cx.notify();
+        if !p.source || p.loading { return }
+        let Some(XmlRows::Pending(source)) = p.preview.as_ref().and_then(|v| v.source.as_ref()) else { return };
+        let source = source.clone();
+        let request = Arc::downgrade(&p.request);
+        let lock = p.preview_lock.clone();
+        p.loading = true;
+        let task = cx.background_executor().spawn(async move {
+            let _guard = lock.lock().await;
+            source.lines().map(text_rows).map_err(|e| format!("{e:#}"))
+        });
+        p.preview_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |w, cx| {
+                let Some(p) = w.git.as_mut().filter(|_| request.strong_count() != 0) else { return };
+                p.loading = false;
+                match result {
+                    Ok(rows) => if let Some(v) = &mut p.preview {
+                        v.source = Some(XmlRows::Ready(DiffRows::new(rows, Default::default())));
+                    },
+                    Err(e) => {
+                        p.source = false;
+                        w.show_toast_kind(ui::ToastKind::Error, &crate::settings::diagnostic(&e), cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn git_file_row(i: usize, row: &FileRow, selected: bool, busy: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let FileRow { change, title, detail, name } = row;
+        let path = change.path.clone();
+        let open_id = change.document.as_ref().filter(|_| path.starts_with("Notes/")).map(|doc| doc.id.clone());
+        let can_open = !busy && change.kind != 'D' && open_id.is_some();
+        let (label, color) = match change.kind {
+            'A' => (tr("新增", "Added"), Theme::diff_added()),
+            'D' => (tr("删除", "Deleted"), Theme::danger()),
+            _ => (tr("修改", "Modified"), Theme::primary()),
+        };
+        let stage_path = path.clone(); let unstage_path = path.clone(); let discard_path = path.clone();
+        let can_discard = change.unstaged && !fdl_core::git::is_internal_path(&path) && (change.kind != 'A'
+            || !matches!(path.as_str(), "quiet.json" | ".gitattributes" | ".gitignore"));
+        div().id(("git-file", i)).w_full().min_h(px(58.)).px(px(10.)).py(px(9.)).flex().items_center().gap(px(9.))
+            .rounded(px(7.)).cursor_pointer().when(selected, |d| d.bg(Theme::block_selected()))
+            .when(!selected, |d| d.hover(|s| s.bg(Theme::fill_hover())))
+            .child(ui::icon("file-text", 16., Theme::icon()))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(4.))
+                .child(div().id(("git-file-title", i)).truncate().text_size(px(13.)).text_color(Theme::text()).child(title.clone()).tip(name, None))
+                .child(div().truncate().text_size(px(10.)).text_color(Theme::text_caption()).child(detail.clone()))
+                .child(div().flex().items_center().gap(px(6.))
+                    .child(div().text_size(px(10.)).text_color(color).child(label))
+                    .when(change.staged, |d| d.child(div().text_size(px(10.)).text_color(Theme::diff_added())
+                        .child(if change.unstaged { tr("部分已暂存", "Partly staged") } else { tr("已暂存", "Staged") })))))
+            .child(div().flex_none().flex().items_center().gap(px(2.))
+                .child(tool(("git-open", i), Tool::Open, tr("打开文件", "Open file"), can_open)
+                    .when(can_open, |d| d.on_click(cx.listener(move |w, _, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(id) = &open_id && w.try_open(id, window, cx)
+                            && let Some(editor) = &w.editor { editor.read(cx).focus(window); }
+                    }))))
+                .when(change.unstaged, |d| d.child(tool(("git-stage", i), Tool::Stage, tr("暂存修改", "Stage changes"), !busy)
+                    .when(!busy, |d| d.on_click(cx.listener(move |w, _, window, cx| {
+                        cx.stop_propagation(); w.git_action(Action::Stage(stage_path.clone()), window, cx);
+                    })))))
+                .when(change.staged, |d| d.child(tool(("git-unstage", i), Tool::Unstage, tr("取消暂存", "Unstage changes"), !busy)
+                    .when(!busy, |d| d.on_click(cx.listener(move |w, _, window, cx| {
+                        cx.stop_propagation(); w.git_action(Action::Unstage(unstage_path.clone()), window, cx);
+                    })))))
+                .child(tool(("git-discard", i), Tool::Discard, tr("丢弃未暂存的修改", "Discard unstaged changes"), !busy && can_discard)
+                    .when(!busy && can_discard, |d| d.on_click(cx.listener(move |w, _, _, cx| {
+                        cx.stop_propagation(); w.confirm = Some(crate::app::Confirm::GitDiscard(discard_path.clone())); cx.notify();
+                    })))))
+            .on_click(cx.listener(move |w, _, window, cx| w.select_git_change(path.clone(), window, cx)))
+    }
+
+    pub(crate) fn render_git(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(p) = &mut self.git && p.files.lang != crate::settings::lang() {
+            p.files = GitFiles::new(p.status.as_ref());
+        }
         let header = crate::trash::page_header(self, tr("Git 变更", "Git changes"), 26., cx);
         let Some(p) = &self.git else { return div().child(header).into_any_element() };
         let status = p.status.as_ref();
-        let count = status.map_or(0, |s| s.visible_changes().count());
-        let staged = status.map_or(0, |s| s.visible_changes().filter(|c| c.staged).count());
-        let unstaged = status.is_some_and(|s| s.visible_changes().any(|c| c.unstaged));
+        let count = p.files.rows.len();
+        let staged = p.files.staged;
+        let unstaged = p.files.unstaged;
         let busy = self.store.file_task_busy() || self.tree_writes_pending();
         let has_changes = status.is_some_and(|s| !s.changes.is_empty());
         let can_commit = has_changes && !busy;
         let (ahead, behind) = status.map_or((0, 0), |s| (s.ahead, s.behind));
-        let mut files = div().id("git-files").flex_1().min_h_0().overflow_y_scroll().p(px(8.));
-        let mut selected_label = None;
-        if let Some(status) = status {
-            for (i, (change, title, detail)) in labels(status).enumerate() {
-                let path = change.path.clone();
-                let open_id = self.entries.iter().map(|e| (&e.id, &e.meta))
-                    .chain(self.trash.iter().map(|e| (&e.id, &e.meta)))
-                    .find(|(_, meta)| !meta.local() && meta.rel == path).map(|(id, _)| id.clone());
-                let can_open = !busy && change.kind != 'D' && open_id.is_some();
-                let (label, color) = match change.kind {
-                    'A' => (tr("新增", "Added"), Theme::diff_added()),
-                    'D' => (tr("删除", "Deleted"), Theme::danger()),
-                    _ => (tr("修改", "Modified"), Theme::primary()),
-                };
-                let selected = p.selected.as_deref() == Some(&path);
-                let name = format!("{title} · {detail}");
-                if selected { selected_label = Some(name.clone()); }
-                let stage_path = path.clone(); let unstage_path = path.clone(); let discard_path = path.clone();
-                let can_discard = change.unstaged && !fdl_core::git::is_internal_path(&path) && (change.kind != 'A'
-                    || !matches!(path.as_str(), "quiet.json" | ".gitattributes" | ".gitignore"));
-                files = files.child(div().id(("git-file", i)).w_full().min_h(px(58.)).px(px(10.)).py(px(9.)).flex().items_center().gap(px(9.))
-                    .rounded(px(7.)).cursor_pointer().when(selected, |d| d.bg(Theme::block_selected()))
-                    .when(!selected, |d| d.hover(|s| s.bg(Theme::fill_hover())))
-                    .child(ui::icon("file-text", 16., Theme::icon()))
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(4.))
-                        .child(div().id(("git-file-title", i)).truncate().text_size(px(13.)).text_color(Theme::text()).child(title).tip(&name, None))
-                        .child(div().truncate().text_size(px(10.)).text_color(Theme::text_caption()).child(detail))
-                        .child(div().flex().items_center().gap(px(6.))
-                            .child(div().text_size(px(10.)).text_color(color).child(label))
-                            .when(change.staged, |d| d.child(div().text_size(px(10.)).text_color(Theme::diff_added())
-                                .child(if change.unstaged { tr("部分已暂存", "Partly staged") } else { tr("已暂存", "Staged") })))))
-                    .child(div().flex_none().flex().items_center().gap(px(2.))
-                        .child(tool(("git-open", i), Tool::Open, tr("打开文件", "Open file"), can_open)
-                            .when(can_open, |d| d.on_click(cx.listener(move |w, _, window, cx| {
-                                cx.stop_propagation();
-                                if let Some(id) = &open_id && w.try_open(id, window, cx)
-                                    && let Some(editor) = &w.editor { editor.read(cx).focus(window); }
-                            }))))
-                        .when(change.unstaged, |d| d.child(tool(("git-stage", i), Tool::Stage, tr("暂存修改", "Stage changes"), !busy)
-                            .when(!busy, |d| d.on_click(cx.listener(move |w, _, window, cx| {
-                                cx.stop_propagation(); w.git_action(Action::Stage(stage_path.clone()), window, cx);
-                            })))))
-                        .when(change.staged, |d| d.child(tool(("git-unstage", i), Tool::Unstage, tr("取消暂存", "Unstage changes"), !busy)
-                            .when(!busy, |d| d.on_click(cx.listener(move |w, _, window, cx| {
-                                cx.stop_propagation(); w.git_action(Action::Unstage(unstage_path.clone()), window, cx);
-                            })))))
-                        .child(tool(("git-discard", i), Tool::Discard, tr("丢弃未暂存的修改", "Discard unstaged changes"), !busy && can_discard)
-                            .when(!busy && can_discard, |d| d.on_click(cx.listener(move |w, _, _, cx| {
-                                cx.stop_propagation(); w.confirm = Some(crate::app::Confirm::GitDiscard(discard_path.clone())); cx.notify();
-                            })))))
-                    .on_click(cx.listener(move |w, _, window, cx| w.select_git_change(path.clone(), window, cx))));
-            }
+        let selected_label = p.selected.as_deref().and_then(|path| p.files.name(path));
+        let mut files = div().flex_1().min_h_0();
+        if count > 0 {
+            let rows = p.files.clone();
+            let selected = p.selected.clone();
+            let items = list(p.file_scroll.clone(), cx.processor(move |_, group: usize, _, cx| {
+                let start = group * FILES_PER_ITEM;
+                div().px(px(8.)).children((start..(start + FILES_PER_ITEM).min(count)).map(|i| {
+                    let row = &rows.rows[i];
+                    Self::git_file_row(i, row, selected.as_ref() == Some(&row.change.path), busy, cx)
+                })).into_any_element()
+            })).size_full().py(px(8.));
+            files = scrolling_list(&p.file_scroll, items);
         }
         if count == 0 {
-            files = files.child(div().p(px(16.)).text_size(px(12.)).line_height(px(20.)).text_color(Theme::text_caption())
+            files = files.p(px(8.)).child(div().p(px(16.)).text_size(px(12.)).line_height(px(20.)).text_color(Theme::text_caption())
                 .child(if has_changes { tr("空行和等价的 XML 源码变更已隐藏，提交时会还原。", "Blank-line and equivalent XML source changes are hidden and will be restored on commit.") }
                     else if status.is_some() { tr("工作区干净，没有未提交的变更。", "Working tree clean. No uncommitted changes.") }
                     else { tr("刷新后查看文档库的变更。", "Refresh to see library changes.") }));
@@ -323,12 +442,16 @@ impl Workspace {
                     .when(can_commit, |d| d.on_click(cx.listener(|w, _, window, cx| w.git_action(Action::Commit, window, cx))))));
         let mut diff = div().flex_1().min_w_0().h_full().flex().flex_col();
         if let Some(preview) = &p.preview {
-            let rows = if p.source { preview.source.as_ref().unwrap_or(&preview.text) } else { preview.formatted.as_ref().unwrap_or(&preview.text) };
+            let source_loading = p.source && p.loading;
+            let rows = match (&preview.source, p.source) {
+                (Some(XmlRows::Ready(rows)), true) => rows,
+                _ => preview.formatted.as_ref().unwrap_or(&preview.text),
+            };
             let (added, removed) = rows.counts;
             diff = diff.child(div().flex_none().min_h(px(72.)).p(px(18.)).flex().flex_col().gap(px(7.))
                 .child(div().flex().items_center().gap(px(12.))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(selected_label.unwrap_or_default()))
-                    .when(!preview.binary, |d| d
+                    .when(!preview.binary && !source_loading, |d| d
                         .child(div().flex_none().text_size(px(12.)).text_color(Theme::diff_added()).child(format!("+{added}")))
                         .child(div().flex_none().text_size(px(12.)).text_color(Theme::danger()).child(format!("−{removed}")))))
                 .child(div().flex().items_center().justify_between().gap(px(8.))
@@ -336,13 +459,15 @@ impl Workspace {
                         tr("暂存区 → 工作区 · 只读对比", "Index → Working tree · Read only")
                     } else { tr("上次提交 → 工作区 · 只读对比", "Last commit → Working tree · Read only") }))
                     .when(preview.source.is_some(), |d| d.child(ui::secondary_button("git-diff-source", if p.source { tr("查看正文", "Show text") } else { tr("查看源码", "Show source") })
-                        .on_click(cx.listener(|w, _, _, cx| { if let Some(p) = &mut w.git { p.source = !p.source; } cx.notify(); }))))));
-            if let Some(sides) = &preview.drawing {
+                        .on_click(cx.listener(|w, _, window, cx| w.toggle_git_source(window, cx)))))));
+            if source_loading {
+                diff = diff.child(empty(tr("正在载入对比…", "Loading diff…")));
+            } else if let Some(sides) = &preview.drawing {
                 diff = diff.child(drawing_comparison(sides, preview.from_index));
             } else if preview.binary {
                 diff = diff.child(empty(tr("图片或附件内容已变更，不提供文本对比。", "Image or attachment changed. No text diff available.")));
             } else if added == 0 && removed == 0 {
-                diff = diff.child(empty(if !p.source && preview.source.as_ref().is_some_and(|source| !source.rows.is_empty()) {
+                diff = diff.child(empty(if !p.source && matches!(&preview.source, Some(XmlRows::Ready(rows)) if !rows.rows.is_empty()) {
                     tr("正文文字相同，可查看源码中的格式或样式变更。", "Text is unchanged. View source to inspect formatting or style changes.")
                 } else { tr("没有可显示的变更。", "No changes to display.") }));
             } else {

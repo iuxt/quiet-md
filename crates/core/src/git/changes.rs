@@ -20,11 +20,28 @@ pub struct ChangePreview {
     pub from_index: bool,
     pub title: String,
     pub lines: Vec<DiffChange<String>>,
-    pub source: Option<Vec<DiffChange<String>>>,
+    pub source: Option<SourceDiff>,
     pub formatted: Option<diff::FormattedDiff>,
     pub binary: bool,
     /// Baseline (HEAD or index) and working tree. A missing side was added or deleted.
     pub drawing: Option<[Option<String>; 2]>,
+}
+
+/// Keep the exact inputs of the formatted comparison until the user asks for XML.
+pub struct SourceDiff { old: String, new: String }
+
+impl SourceDiff {
+    pub fn lines(&self) -> Result<Vec<DiffChange<String>>> {
+        let lines = diff::git_lines(&self.old, &self.new, false)?;
+        if lines.is_empty() && self.old != self.new && !diff::same_xml_document(self.old.as_bytes(), self.new.as_bytes()) {
+            return diff::git_lines(&self.old, &self.new, true);
+        }
+        Ok(lines)
+    }
+}
+
+fn managed_asset(path: &str) -> bool {
+    is_asset_path(path) && path.split('/').skip(1).all(managed_asset_name)
 }
 
 impl LibraryRepo {
@@ -63,80 +80,116 @@ impl LibraryRepo {
         Pointer::parse(blob.content()).ok().flatten()
     }
 
+    fn working_drawing(&self, source: &str) -> Result<Option<(Pointer, String)>> {
+        if !managed_asset(source) { return Ok(None) }
+        let file = safe_path(&self.root, source)?;
+        if !file.try_exists()? { return Ok(None) }
+        let bytes = crate::store::read_bounded(&file, crate::store::EXPORT_FILE_LIMIT)?;
+        Ok(Some(match Pointer::parse(&bytes)? {
+            Some(p) => { let uri = p.drawing_source(); (p, uri) },
+            None => (Pointer::of(&bytes), source.to_string()),
+        }))
+    }
+
     pub fn change_preview(&self, path: &str) -> Result<ChangePreview> {
-        safe_path(&self.root, path)?;
+        self.change_preview_while(path, || true)
+    }
+
+    /// Stop between expensive steps when the selection changes.
+    pub fn change_preview_while(&self, path: &str, current: impl Fn() -> bool) -> Result<ChangePreview> {
+        ensure!(current(), "已取消预览");
+        let file = safe_path(&self.root, path)?;
         let head = self.repo.head().ok().and_then(|h| h.peel_to_tree().ok());
-        let working = self.read_worktree(false)?;
-        let after = self.repo.find_tree(working.id)?;
-        let new = after.get_path(Path::new(path)).ok();
+        // Membership and titles come from the manifest. Never build a Git tree or
+        // read unrelated bodies and LFS objects just to display one change.
+        let bytes = crate::store::read_bounded(&safe_path(&self.root, MANIFEST)?, crate::manifest::MAX_BYTES as u64)?;
+        let manifest = Manifest::parse(&bytes)?;
+        let note = owner(path).and_then(|id| manifest.notes.iter().map(|n| (&n.id, &n.filename, &n.title))
+            .chain(manifest.trash.iter().map(|n| (&n.id, &n.filename, &n.title))).find(|(key, _, _)| key.as_str() == id));
+        let managed = path == MANIFEST || RULE_FILES.contains(&path) || managed_asset(path)
+            || note.is_some_and(|(_, filename, _)| path.split_once('/') == Some((NOTES, filename.as_str())));
+        let exists = managed && file.try_exists()? && file.is_file();
         // A staged addition can be permanently deleted before its first commit.
-        // Use the same index tree for its body, title and all historical drawings.
-        let from_index = new.is_none() && head.as_ref().is_none_or(|t| t.get_path(Path::new(path)).is_err());
+        let from_index = !exists && head.as_ref().is_none_or(|t| t.get_path(Path::new(path)).is_err());
         let before = if from_index { Some(self.index_tree()?) } else { head };
         let old = before.as_ref().and_then(|t| t.get_path(Path::new(path)).ok());
-        ensure!(old.is_some() || new.is_some(), "这个文件不在 Git 管理的文档库中");
-        let read = |entry: Option<git2::TreeEntry<'_>>| -> Result<Vec<u8>> {
-            let Some(entry) = entry else { return Ok(vec![]) };
+        ensure!(old.is_some() || exists, "这个文件不在 Git 管理的文档库中");
+        let title = note.map(|(_, _, title)| title.clone()).or_else(|| {
+            let id = owner(path)?;
+            self.change_documents([before.as_ref()], BTreeSet::from([id])).get(id).map(|doc| doc.title.clone())
+        }).unwrap_or_else(|| path.to_string());
+        let mut preview = ChangePreview { from_index, title, lines: vec![], source: None, formatted: None, binary: true, drawing: None };
+        if is_asset_path(path) {
+            if path.split_once('/').is_some_and(|(dir, _)| dir == DRAWING) && path.ends_with(".excalidraw") {
+                let previous = old.map(|entry| -> Result<String> {
+                    let blob = self.repo.find_blob(entry.id())?;
+                    Ok(Pointer::parse(blob.content())?.context("画板缺少 LFS 指针")?.drawing_source())
+                }).transpose()?;
+                let current = if exists {
+                    Some(Pointer::placeholder(&file)?.map_or_else(|| path.to_string(), |p| p.drawing_source()))
+                } else { None };
+                preview.drawing = Some([previous, current]);
+            }
+            return Ok(preview)
+        }
+        let old = if let Some(entry) = old {
             let blob = self.repo.find_blob(entry.id())?;
             ensure!(blob.size() <= crate::store::EXPORT_FILE_LIMIT as usize, "文件过大，无法对比");
-            Ok(blob.content().to_vec())
-        };
-        let title = owner(path).and_then(|id| self.change_documents([Some(&after), before.as_ref()], BTreeSet::from([id]))
-            .get(id).map(|doc| doc.title.clone())).unwrap_or_else(|| path.to_string());
-        // The working tree stores pointers too, but an unstaged object may only
-        // exist as the original file. Read that side from disk unless it is a placeholder.
-        if path.split_once('/').is_some_and(|(dir, _)| dir == DRAWING) && path.ends_with(".excalidraw") {
-            let source = |entry| -> Result<String> {
-                Ok(Pointer::parse(&read(Some(entry))?)?.context("画板缺少 LFS 指针")?.drawing_source())
-            };
-            let previous = old.map(source).transpose()?;
-            let current = if working.placeholders.contains(path) { new.map(source).transpose()? }
-                else { new.map(|_| path.to_string()) };
-            return Ok(ChangePreview { from_index, title, lines: vec![], source: None, formatted: None, binary: true, drawing: Some([previous, current]) });
-        }
-        let old = read(old)?; let new = read(new)?;
-        let binary = is_asset_path(path) || old.contains(&0) || new.contains(&0)
-            || std::str::from_utf8(&old).is_err() || std::str::from_utf8(&new).is_err();
-        if binary { return Ok(ChangePreview { from_index, title, lines: vec![], source: None, formatted: None, binary, drawing: None }); }
-        let old = std::str::from_utf8(&old)?; let new = std::str::from_utf8(&new)?;
-        let xml = path.ends_with(".xml");
-        let (lines, source, formatted) = if xml {
-            let formatted = diff::formatted_with(old, new, |previous, block, key| {
-                let tree = if previous { before.as_ref() } else { Some(&after) };
+            blob.content().to_vec()
+        } else { vec![] };
+        let new = if path == MANIFEST { bytes } else if exists {
+            crate::store::read_bounded(&file, crate::store::EXPORT_FILE_LIMIT)?
+        } else { vec![] };
+        ensure!(current(), "已取消预览");
+        if old.contains(&0) || new.contains(&0) { return Ok(preview) }
+        let (Ok(old), Ok(new)) = (String::from_utf8(old), String::from_utf8(new)) else { return Ok(preview) };
+        preview.binary = false;
+        if path.ends_with(".xml") {
+            let mut drawings = BTreeMap::new();
+            preview.formatted = diff::formatted_with(&old, &new, |previous, block, key| {
+                ensure!(current(), "已取消预览");
                 drawing_sources(block, &mut |source| {
-                    // A save can change only the LFS object, leaving even the dimensions unchanged.
-                    let pointer = tree.and_then(|t| self.drawing_pointer(t, source));
-                    key.push('\0');
-                    if let Some(p) = &pointer { key.push_str(&p.oid); }
-                    if previous || working.placeholders.contains(source) {
-                        // Never substitute today's file for a missing historical object.
-                        *source = pointer.map(|p| p.drawing_source()).unwrap_or_default();
-                    }
-                });
+                    use std::collections::btree_map::Entry;
+                    // A save can change only the scene, leaving even the dimensions unchanged.
+                    let (oid, resolved) = match drawings.entry((previous, source.clone())) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => {
+                            let drawing = if previous {
+                                before.as_ref().and_then(|t| self.drawing_pointer(t, source)).map(|p| (p.oid.clone(), p.drawing_source()))
+                            } else {
+                                self.working_drawing(source)?.map(|(p, uri)| (p.oid, uri))
+                            };
+                            e.insert(drawing.unwrap_or_default())
+                        }
+                    };
+                    key.push('\0'); key.push_str(oid);
+                    source.clone_from(resolved);
+                    Ok(())
+                })
             })?;
-            let lines = if formatted.is_some() { vec![] } else {
-                diff::git_lines(&diff::readable(old, false), &diff::readable(new, false), true)?
-            };
-            let mut source = diff::git_lines(old, new, false)?;
-            if old != new && source.is_empty() && !diff::same_xml_document(old.as_bytes(), new.as_bytes()) {
-                source = diff::git_lines(old, new, true)?;
+            if preview.formatted.is_none() {
+                preview.lines = diff::git_lines(&diff::readable(&old, false), &diff::readable(&new, false), true)?;
             }
-            (lines, Some(source), formatted)
-        } else { (diff::git_lines(old, new, path.ends_with(".md"))?, None, None) };
-        Ok(ChangePreview { from_index, title, lines, source, formatted, binary, drawing: None })
+            preview.source = Some(SourceDiff { old, new });
+        } else {
+            preview.lines = diff::git_lines(&old, &new, path.ends_with(".md"))?;
+        }
+        ensure!(current(), "已取消预览");
+        Ok(preview)
     }
 }
 
-fn drawing_sources(block: &mut Block, f: &mut impl FnMut(&mut String)) {
+fn drawing_sources(block: &mut Block, f: &mut impl FnMut(&mut String) -> Result<()>) -> Result<()> {
     match &mut block.kind {
         BlockKind::Drawing(d) => {
-            f(&mut d.source);
-            if !d.preview.is_empty() { f(&mut d.preview); }
+            f(&mut d.source)?;
+            if !d.preview.is_empty() { f(&mut d.preview)?; }
         }
         BlockKind::Table(t) => for cell in t.rows.iter_mut().flatten() {
-            for child in &mut cell.blocks { drawing_sources(child, f); }
+            for child in &mut cell.blocks { drawing_sources(child, f)?; }
         },
         _ => {}
     }
-    for child in &mut block.children { drawing_sources(child, f); }
+    for child in &mut block.children { drawing_sources(child, f)?; }
+    Ok(())
 }

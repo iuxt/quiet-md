@@ -21,6 +21,16 @@ impl Pointer {
         ensure!(size <= LIMIT, "LFS 指针格式无效或文件超过 256 MiB");
         Ok(Self { oid: oid.to_string(), size })
     }
+    // The renderer reads the scene itself. Only load the whole file here if it is a pointer.
+    pub(super) fn placeholder(path: &Path) -> Result<Option<Self>> {
+        use std::io::Read;
+        let file = std::fs::File::open(path)?;
+        ensure!(file.metadata()?.len() <= LIMIT, "文件过大，无法对比");
+        let mut prefix = Vec::new();
+        file.take(VERSION.len() as u64).read_to_end(&mut prefix)?;
+        if prefix != VERSION.as_bytes() { return Ok(None) }
+        Self::parse(&crate::store::read_bounded(path, LIMIT)?)
+    }
     pub fn parse(bytes: &[u8]) -> Result<Option<Self>> {
         if !bytes.starts_with(VERSION.as_bytes()) { return Ok(None) }
         let text = std::str::from_utf8(bytes)?;

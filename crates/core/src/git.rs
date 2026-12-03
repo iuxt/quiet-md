@@ -12,7 +12,7 @@ mod changes;
 mod settings;
 mod staging;
 mod sync;
-pub use changes::{ChangeDocument, ChangePreview};
+pub use changes::{ChangeDocument, ChangePreview, SourceDiff};
 pub use lfs::Pointer;
 pub(crate) use staging::CommitScope;
 pub use sync::CommitAndPush;
@@ -762,13 +762,17 @@ fn manifest_entries(shared: Manifest) -> BTreeMap<String, Metadata> {
     entries
 }
 
+fn managed_asset_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.ends_with(".bak") && !name.ends_with(".tmp")
+}
+
 fn collect(root: &Path, dir: &str, out: &mut BTreeSet<String>) -> Result<()> {
     let dir_path = safe_path(root, dir)?;
     if !dir_path.exists() { return Ok(()) }
     for entry in std::fs::read_dir(dir_path)? {
         let entry = entry?;
         let name = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("资源文件名不是 UTF-8"))?;
-        if name.starts_with('.') || name.ends_with(".bak") || name.ends_with(".tmp") { continue }
+        if !managed_asset_name(&name) { continue }
         let path = format!("{dir}/{name}");
         ensure!(!entry.file_type()?.is_symlink(), "资源不能使用符号链接：{path}");
         if entry.file_type()?.is_dir() { collect(root, &path, out)?; } else { out.insert(path); }

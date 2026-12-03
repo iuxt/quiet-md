@@ -14,7 +14,9 @@ pub(crate) struct GitPanel {
     auto_pull_minutes: Option<u32>,
     pub(super) status: Option<Status>, settings_error: Option<String>, settings_notice: Option<String>,
     pub(super) selected: Option<String>, pub(super) preview: Option<crate::git_panel::GitPreview>, pub(super) loading: bool,
-    pub(super) source: bool, pub(super) request: u64,
+    pub(super) source: bool, pub(super) request: Arc<()>,
+    pub(super) files: std::rc::Rc<crate::git_panel::GitFiles>, pub(super) file_scroll: ListState,
+    pub(super) preview_task: Option<Task<()>>, pub(super) preview_lock: Arc<async_lock::Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -44,7 +46,9 @@ impl Workspace {
             message: field(tr("提交说明", "Commit message"), &message, false),
             auto_pull_minutes: None,
             status: None, settings_error: error, settings_notice: None,
-            selected: None, preview: None, loading: false, source: false, request: 0,
+            selected: None, preview: None, loading: false, source: false, request: Arc::new(()),
+            files: crate::git_panel::GitFiles::new(None), file_scroll: ListState::new(0, ListAlignment::Top, px(0.)),
+            preview_task: None, preview_lock: Default::default(),
         });
     }
 
@@ -65,7 +69,7 @@ impl Workspace {
         let saved_minutes = auto_pull::settings(cx).0;
         let panel = self.git.as_mut().unwrap(); panel.settings_error = None; panel.settings_notice = None;
         let settings_feedback = matches!(action, Action::Enable | Action::Configure | Action::Clone(_));
-        panel.request += 1; panel.preview = None; panel.loading = false;
+        panel.clear_preview();
         let config = Config { name: panel.name.read(cx).text.clone(), email: panel.email.read(cx).text.clone(), remote: panel.remote.read(cx).text.trim().to_string(),
             branch: String::new(), lfs_url: panel.lfs.read(cx).text.trim().to_string(),
             ssh_key: panel.ssh_key.read(cx).text.trim().to_string(), lfs_ca_info: panel.lfs_ca_info.read(cx).text.trim().to_string(),
@@ -145,7 +149,7 @@ impl Workspace {
                 match result {
                     Ok((status, notice, clone)) => {
                         if let Some(path) = clone { w.confirm = Some(Confirm::SwitchLibrary(path)); }
-                        if let Some(panel) = w.git.as_mut() { panel.status = status; }
+                        if let Some(panel) = w.git.as_mut() { panel.set_status(status); }
                         if !notice.is_empty() {
                             if settings_feedback {
                                 if let Some(panel) = w.git.as_mut() { panel.settings_notice = Some(notice); }

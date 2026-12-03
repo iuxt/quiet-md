@@ -146,7 +146,8 @@ fn code_blank_lines_stay_visible_and_are_committed_in_both_note_formats() {
             let path = format!("Notes/{id}.{ext}");
             if staged { store.git_stage(&path, true).unwrap(); }
             let preview = repo.change_preview(&path).unwrap();
-            assert!(preview.source.as_ref().unwrap_or(&preview.lines).iter().any(|line| line.kind == crate::diff::Kind::Added && line.content.is_empty()));
+            let lines = preview.source.map(|s| s.lines().unwrap()).unwrap_or(preview.lines);
+            assert!(lines.iter().any(|line| line.kind == crate::diff::Kind::Added && line.content.is_empty()));
         }
         assert_eq!(repo.status().unwrap().visible_changes().filter(|c| c.path.starts_with("Notes/")).count(), 2);
         let commit = store.git_commit("keep empty code lines").unwrap().unwrap();
@@ -184,7 +185,7 @@ fn xml_source_only_changes_are_hidden_and_restored_on_commit() {
         std::fs::write(&file, &with_paragraph).unwrap();
         let preview = repo.change_preview(&path).unwrap();
         assert!(preview.formatted.unwrap().into_rows().next().is_none());
-        assert!(preview.source.unwrap().iter().any(|r| r.content == "<p></p>"));
+        assert!(preview.source.unwrap().lines().unwrap().iter().any(|r| r.content == "<p></p>"));
         if staged {
             store.git_stage(&path, true).unwrap();
             std::fs::write(&file, format!("{original}<p/>\n")).unwrap();
@@ -953,7 +954,7 @@ fn change_previews_compare_managed_text_and_keep_binary_assets_out() {
     let repo = lib.git(); configure(&repo, &Library::new().0);
     let added = repo.change_preview(&path).unwrap();
     assert_eq!(added.title, "Preview note");
-    assert_eq!(added.source.unwrap().into_iter().filter(|row| row.kind == Added).count(), 2);
+    assert_eq!(added.source.unwrap().lines().unwrap().into_iter().filter(|row| row.kind == Added).count(), 2);
     assert_eq!(added.formatted.unwrap().into_rows().filter(|row| row.kind == Added).count(), 2);
     assert!(repo.change_preview("../outside").is_err());
     std::fs::write(lib.0.join("unmanaged.txt"), "private").unwrap();
@@ -962,7 +963,7 @@ fn change_previews_compare_managed_text_and_keep_binary_assets_out() {
     let original = std::fs::read_to_string(lib.0.join(&path)).unwrap();
     std::fs::write(lib.0.join(&path), format!("\n{original}")).unwrap();
     let formatting = repo.change_preview(&path).unwrap();
-    assert!(formatting.source.unwrap().is_empty());
+    assert!(formatting.source.unwrap().lines().unwrap().is_empty());
     assert!(formatting.formatted.unwrap().into_rows().next().is_none());
     std::fs::write(lib.0.join(&path), original.replace("Before", "<b>Before</b>")).unwrap();
     let styled = repo.change_preview(&path).unwrap();
@@ -970,7 +971,7 @@ fn change_previews_compare_managed_text_and_keep_binary_assets_out() {
     let body = format!(" \t\n{}", original.replace("Before", "After"));
     std::fs::write(lib.0.join(&path), body).unwrap();
     let changed = repo.change_preview(&path).unwrap();
-    let source = changed.source.unwrap();
+    let source = changed.source.unwrap().lines().unwrap();
     assert_eq!(source.iter().map(|row| (row.kind, row.number)).collect::<Vec<_>>(), [(Same, 2), (Removed, 2), (Added, 3)]);
     let rows = changed.formatted.unwrap().into_rows().collect::<Vec<_>>();
     assert_eq!(rows.iter().map(|row| (row.kind, row.number)).collect::<Vec<_>>(), [(Same, 1), (Removed, 2), (Added, 2)]);
@@ -995,6 +996,42 @@ fn change_previews_compare_managed_text_and_keep_binary_assets_out() {
     let removed = repo.change_preview(&path).unwrap();
     assert_eq!(removed.title, "Preview note");
     assert_eq!(removed.formatted.unwrap().into_rows().filter(|row| row.kind == Removed).count(), 2);
+}
+
+#[test]
+fn change_previews_isolate_the_selection_and_keep_the_source_snapshot() {
+    let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
+    let id = store.create_from(&doc("Selected")).unwrap();
+    let path = format!("Notes/{id}.xml");
+    let repo = lib.git();
+    // A malformed unrelated pointer would fail a full worktree scan.
+    std::fs::create_dir_all(lib.0.join("Files")).unwrap();
+    std::fs::write(lib.0.join("Files/other"), b"version https://git-lfs.github.com/spec/v1\nbroken").unwrap();
+    assert!(repo.read_worktree(false).is_err());
+    let preview = repo.change_preview(&path).unwrap();
+    std::fs::write(lib.0.join(&path), "<p>later</p>").unwrap();
+    let lines = preview.source.unwrap().lines().unwrap();
+    assert!(lines.iter().any(|row| row.content.contains("Selected")));
+    assert!(!lines.iter().any(|row| row.content.contains("later")));
+    for unmanaged in ["Notes/unlisted.xml", "Files/.hidden", "Files/ignored.tmp", "Files/backup.bak"] {
+        std::fs::write(lib.0.join(unmanaged), "ignored").unwrap();
+        assert!(repo.change_preview(unmanaged).is_err());
+    }
+}
+
+#[test]
+fn change_previews_stop_when_selection_expires() {
+    let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
+    let mut document = doc("Cancel");
+    document.blocks = (0..100).map(|_| crate::model::Block::text("paragraph")).collect();
+    let path = format!("Notes/{}.xml", store.create_from(&document).unwrap());
+    let checks = std::cell::Cell::new(0);
+    let result = lib.git().change_preview_while(&path, || {
+        checks.set(checks.get() + 1);
+        checks.get() < 10
+    });
+    assert_eq!(result.err().unwrap().to_string(), "已取消预览");
+    assert_eq!(checks.get(), 10);
 }
 
 #[test]
@@ -1031,7 +1068,7 @@ fn change_previews_follow_drawing_versions_through_permanent_deletion() {
     assert_eq!(read(&old.unwrap()), b"original");
     assert_eq!(read(&new.unwrap()), b"edited");
     assert_eq!(drawings(), [(Kind::Removed, b"original".to_vec()), (Kind::Added, b"edited".to_vec())]);
-    assert!(repo.change_preview(&path).unwrap().source.unwrap().is_empty());
+    assert!(repo.change_preview(&path).unwrap().source.unwrap().lines().unwrap().is_empty());
     // A staged LFS placeholder also resolves to pixels through its cached object.
     repo.stage(&board).unwrap();
     std::fs::write(lib.0.join(&board), Pointer::of(b"edited").text()).unwrap();
@@ -1137,7 +1174,7 @@ fn change_previews_report_edits_after_1200_lines_and_blocks() {
     assert_eq!(positions(&text.lines), expected);
     assert_eq!(text.lines.last().unwrap().content, "New final line");
     let xml = repo.change_preview(&xml).unwrap();
-    let source = xml.source.unwrap();
+    let source = xml.source.unwrap().lines().unwrap();
     let expected = expected.map(|(kind, number)| (kind, number + 1));
     assert_eq!(positions(&source), expected);
     assert_eq!(source.last().unwrap().content, "<p><b>Line 5000</b></p>");

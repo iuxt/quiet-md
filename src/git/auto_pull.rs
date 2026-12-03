@@ -104,8 +104,8 @@ fn refresh_windows(writer: crate::store::Store, status: Option<Status>, baseline
         let _ = handle.update(cx, |w, window, cx| {
             w.refresh_after_git(None, baselines, window, cx);
             if let Some(panel) = &mut w.git {
-                panel.status = status.clone();
-                panel.request += 1; panel.preview = None; panel.loading = false; panel.selected = None;
+                panel.set_status(status.clone());
+                panel.clear_preview(); panel.selected = None;
             }
         });
     }
