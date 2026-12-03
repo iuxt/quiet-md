@@ -209,7 +209,14 @@ impl FormattedDiff {
     }
 }
 
-pub(crate) fn formatted(old: &str, new: &str) -> Result<Option<FormattedDiff>> {
+#[cfg(test)]
+fn formatted(old: &str, new: &str) -> Result<Option<FormattedDiff>> {
+    formatted_with(old, new, |_, _, _| {})
+}
+
+/// Include external content in each block key and resolve its read-only preview
+/// after capturing the original XML, so a changed reference still counts.
+pub(crate) fn formatted_with(old: &str, new: &str, mut prepare: impl FnMut(bool, &mut crate::model::Block, &mut String)) -> Result<Option<FormattedDiff>> {
     use crate::{docxml, model::{Block, BlockKind, Document}};
     use std::fmt::Write as _;
     let document = |xml: &str| -> Option<Document> {
@@ -222,24 +229,26 @@ pub(crate) fn formatted(old: &str, new: &str) -> Result<Option<FormattedDiff>> {
         }
         Some(doc)
     };
-    let (Some(old), Some(new)) = (document(old), document(new)) else { return Ok(None) };
+    let (Some(mut old), Some(mut new)) = (document(old), document(new)) else { return Ok(None) };
     let ((old_keys, old_skipped), (new_keys, new_skipped)) = {
         let mut ids = rustc_hash::FxHashMap::default();
-        let mut encode = |doc: &Document| {
+        let mut encode = |previous, doc: &mut Document| {
             let mut buf = String::new();
             let mut skipped = SkippedPositions::default();
-            for (index, block) in doc.blocks.iter().enumerate() {
+            for (index, block) in doc.blocks.iter_mut().enumerate() {
                 if is_blank_paragraph(block) {
                     skipped.skip(index + 1);
                     continue;
                 }
                 let next = ids.len();
-                let id = ids.entry(docxml::serialize_block(block)).or_insert(next);
+                let mut key = docxml::serialize_block(block);
+                prepare(previous, block, &mut key);
+                let id = ids.entry(key).or_insert(next);
                 writeln!(buf, "{id}").unwrap();
             }
             (buf, skipped)
         };
-        (encode(&old), encode(&new))
+        (encode(true, &mut old), encode(false, &mut new))
     };
     let mut rows = Vec::new();
     git_changes(old_keys.as_bytes(), new_keys.as_bytes(), |kind, number, _| {

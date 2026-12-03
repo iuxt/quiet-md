@@ -3,14 +3,14 @@ mod block;
 mod text;
 
 use crate::{app::{View, Workspace}, git::Action, model::{Block, BlockId}, settings::tr, theme::{self, Theme}, ui::{self, TipExt}};
-use fdl_core::{diff::{DiffChange, Kind}, git::{ChangePreview, LibraryRepo}, store::Store};
+use fdl_core::{diff::{DiffChange, Kind}, git::{Change, ChangePreview, LibraryRepo, Status}, manifest::NOTES, store::{DRAWING, FILES, IMAGE, Store}};
 use gpui::{prelude::FluentBuilder, *};
-use std::{cell::Cell, collections::HashMap, rc::Rc};
+use std::{cell::Cell, collections::{BTreeMap, HashMap}, rc::Rc};
 
 type EquationNumbers = HashMap<BlockId, u32>;
 
 pub(super) struct GitPreview {
-    title: String, binary: bool, text: DiffRows, source: Option<DiffRows>, formatted: Option<DiffRows>,
+    from_index: bool, binary: bool, drawing: Option<[Option<String>; 2]>, text: DiffRows, source: Option<DiffRows>, formatted: Option<DiffRows>,
 }
 
 struct DiffRows {
@@ -22,7 +22,7 @@ struct DiffRow { kind: Kind, number: usize, content: DiffContent }
 enum DiffContent { Text(SharedString), Block(Box<Block>) }
 
 struct GitPreviewData {
-    title: String, binary: bool, text: Vec<DiffRow>, source: Option<Vec<DiffRow>>,
+    from_index: bool, binary: bool, drawing: Option<[Option<String>; 2]>, text: Vec<DiffRow>, source: Option<Vec<DiffRow>>,
     formatted: Option<Vec<DiffRow>>, eqnos: EquationNumbers,
 }
 
@@ -39,13 +39,13 @@ impl GitPreviewData {
                 DiffRow { kind, number, content: DiffContent::Block(Box::new(content)) }
             }).collect()
         });
-        Self { title: preview.title, binary: preview.binary, text: text(preview.lines), source: preview.source.map(text), formatted, eqnos }
+        Self { from_index: preview.from_index, binary: preview.binary, drawing: preview.drawing, text: text(preview.lines), source: preview.source.map(text), formatted, eqnos }
     }
 }
 
 impl GitPreview {
     fn new(data: GitPreviewData) -> Self {
-        Self { title: data.title, binary: data.binary, text: DiffRows::new(data.text, Default::default()),
+        Self { from_index: data.from_index, binary: data.binary, drawing: data.drawing, text: DiffRows::new(data.text, Default::default()),
             source: data.source.map(|rows| DiffRows::new(rows, Default::default())),
             formatted: data.formatted.map(|rows| DiffRows::new(rows, data.eqnos)) }
     }
@@ -100,7 +100,99 @@ impl DiffRow {
     }
 }
 
+// Resolve names once per document. Siblings may even have identical titles,
+// so number remaining ties in UUID order without exposing file names.
+fn document_labels(status: &Status) -> HashMap<&str, String> {
+    let docs: BTreeMap<_, _> = status.visible_changes().filter_map(|c| c.document.as_deref())
+        .map(|doc| (doc.id.as_str(), doc)).collect();
+    let mut counts = HashMap::new();
+    for doc in docs.values() { *counts.entry(crate::settings::display_title(&doc.title)).or_insert(0) += 1; }
+    let mut groups = BTreeMap::<String, Vec<&str>>::new();
+    for (id, doc) in docs {
+        let title = crate::settings::display_title(&doc.title);
+        let name = if counts[&title] > 1 {
+            doc.parents.iter().map(|p| crate::settings::display_title(p)).chain([title]).collect::<Vec<_>>().join(" › ")
+        } else { title };
+        groups.entry(name).or_default().push(id);
+    }
+    let mut names = HashMap::new();
+    for (name, ids) in &groups {
+        if ids.len() == 1 { names.insert(ids[0], name.clone()); continue }
+        let mut number = 0;
+        for id in ids {
+            // A real title may already end in "(1)".
+            let label = loop {
+                number += 1;
+                let label = format!("{name} ({number})");
+                if !groups.contains_key(&label) { break label }
+            };
+            names.insert(*id, label);
+        }
+    }
+    names
+}
+
+// Keep paths for Git operations. Number resources within each document so
+// multiple changed boards or attachments remain distinguishable without UUIDs.
+fn labels(status: &Status) -> impl Iterator<Item = (&Change, String, String)> {
+    let names = document_labels(status);
+    let mut numbers = HashMap::new();
+    status.visible_changes().map(move |change| {
+        let path = change.path.as_str();
+        let dir = path.split('/').next().unwrap_or_default();
+        let kind = match dir {
+            DRAWING => tr("画板", "Drawing"),
+            IMAGE => tr("图片", "Image"),
+            FILES => tr("附件", "Attachment"),
+            NOTES if path.ends_with(".md") => "Markdown",
+            NOTES => "DocxXML",
+            "quiet.json" => tr("文档库清单", "Library manifest"),
+            ".gitattributes" => tr("Git 属性", "Git attributes"),
+            ".gitignore" => tr("Git 忽略规则", "Git ignore rules"),
+            _ => tr("文件", "File"),
+        };
+        let detail = if matches!(dir, DRAWING | IMAGE | FILES) {
+            let n = numbers.entry((dir, change.document.as_ref().map(|d| d.id.as_str()))).or_insert(0);
+            *n += 1;
+            format!("{kind} {n}")
+        } else { kind.to_string() };
+        match &change.document {
+            Some(doc) => (change, names[doc.id.as_str()].clone(), detail),
+            None => (change, detail, tr("文档库", "Library").to_string()),
+        }
+    })
+}
+
+fn drawing_comparison(sides: &[Option<String>; 2], from_index: bool) -> impl IntoElement {
+    let mut cards = div().w_full().flex().flex_wrap().gap(px(14.));
+    for (i, source) in sides.iter().enumerate() {
+        let Some(source) = source else { continue };
+        let (label, fg, bg) = if i == 0 {
+            (if from_index { tr("暂存区", "Index") } else { tr("上次提交", "Last commit") }, Theme::danger(), Theme::diff_removed_bg())
+        } else {
+            (tr("工作区", "Working tree"), Theme::diff_added(), Theme::diff_added_bg())
+        };
+        let image = crate::editor::image::git_drawing_picture(source, "", 900.)
+            .with_fallback(|| empty(tr("无法加载画板预览", "Drawing preview unavailable")).into_any_element());
+        let height = div().w_full().min_h(px(180.)).max_h(px(480.))
+            .map(|mut d| { d.style().aspect_ratio = Some(1.25); d });
+        let canvas = div().relative().w_full().child(height)
+            .child(div().absolute().inset(px(12.)).child(image.absolute().inset_0().min_w_0().min_h_0()));
+        cards = cards.child(div().flex_grow().flex_shrink().flex_basis(px(280.)).min_w_0().rounded(px(8.)).overflow_hidden()
+            .border_1().border_color(Theme::line_border())
+            .child(div().px(px(14.)).py(px(9.)).bg(bg).text_size(px(13.)).text_color(fg).child(label))
+            .child(canvas));
+    }
+    div().id("git-drawing-comparison").flex_1().min_h_0().overflow_y_scroll().px(px(18.)).pb(px(20.)).child(cards)
+}
+
 impl Workspace {
+    pub(crate) fn git_change_label(&self, path: &str) -> String {
+        self.git.as_ref().and_then(|p| p.status.as_ref()).and_then(|s| {
+            labels(s).find(|(c, _, _)| c.path == path).map(|(_, title, detail)| format!("{title} · {detail}"))
+        }).unwrap_or_else(|| tr("文件", "File").to_string())
+    }
+
     pub(crate) fn open_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.init_git_panel(cx);
         self.show_view(View::Git, cx);
@@ -144,15 +236,13 @@ impl Workspace {
         let can_commit = has_changes && !busy;
         let (ahead, behind) = status.map_or((0, 0), |s| (s.ahead, s.behind));
         let mut files = div().id("git-files").flex_1().min_h_0().overflow_y_scroll().p(px(8.));
+        let mut selected_label = None;
         if let Some(status) = status {
-            for (i, change) in status.visible_changes().enumerate() {
+            for (i, (change, title, detail)) in labels(status).enumerate() {
                 let path = change.path.clone();
-                let note = self.entries.iter().map(|e| (&e.id, &e.meta, &e.title))
-                    .chain(self.trash.iter().map(|e| (&e.id, &e.meta, &e.title)))
-                    .find(|(_, meta, _)| !meta.local() && meta.rel == path);
-                let title = note.map(|(_, _, title)| crate::settings::display_title(title).to_string())
-                    .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
-                let open_id = note.map(|(id, _, _)| id.clone());
+                let open_id = self.entries.iter().map(|e| (&e.id, &e.meta))
+                    .chain(self.trash.iter().map(|e| (&e.id, &e.meta)))
+                    .find(|(_, meta)| !meta.local() && meta.rel == path).map(|(id, _)| id.clone());
                 let can_open = !busy && change.kind != 'D' && open_id.is_some();
                 let (label, color) = match change.kind {
                     'A' => (tr("新增", "Added"), Theme::diff_added()),
@@ -160,6 +250,8 @@ impl Workspace {
                     _ => (tr("修改", "Modified"), Theme::primary()),
                 };
                 let selected = p.selected.as_deref() == Some(&path);
+                let name = format!("{title} · {detail}");
+                if selected { selected_label = Some(name.clone()); }
                 let stage_path = path.clone(); let unstage_path = path.clone(); let discard_path = path.clone();
                 let can_discard = change.unstaged && !fdl_core::git::is_internal_path(&path) && (change.kind != 'A'
                     || !matches!(path.as_str(), "quiet.json" | ".gitattributes" | ".gitignore"));
@@ -168,8 +260,8 @@ impl Workspace {
                     .when(!selected, |d| d.hover(|s| s.bg(Theme::fill_hover())))
                     .child(ui::icon("file-text", 16., Theme::icon()))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap(px(4.))
-                        .child(div().id(("git-file-title", i)).truncate().text_size(px(13.)).text_color(Theme::text()).child(title).tip(&path, None))
-                        .child(div().id(("git-file-path", i)).truncate().text_size(px(10.)).text_color(Theme::text_caption()).child(path.clone()).tip(&path, None))
+                        .child(div().id(("git-file-title", i)).truncate().text_size(px(13.)).text_color(Theme::text()).child(title).tip(&name, None))
+                        .child(div().truncate().text_size(px(10.)).text_color(Theme::text_caption()).child(detail))
                         .child(div().flex().items_center().gap(px(6.))
                             .child(div().text_size(px(10.)).text_color(color).child(label))
                             .when(change.staged, |d| d.child(div().text_size(px(10.)).text_color(Theme::diff_added())
@@ -235,15 +327,19 @@ impl Workspace {
             let (added, removed) = rows.counts;
             diff = diff.child(div().flex_none().min_h(px(72.)).p(px(18.)).flex().flex_col().gap(px(7.))
                 .child(div().flex().items_center().gap(px(12.))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(preview.title.clone()))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(selected_label.unwrap_or_default()))
                     .when(!preview.binary, |d| d
                         .child(div().flex_none().text_size(px(12.)).text_color(Theme::diff_added()).child(format!("+{added}")))
                         .child(div().flex_none().text_size(px(12.)).text_color(Theme::danger()).child(format!("−{removed}")))))
                 .child(div().flex().items_center().justify_between().gap(px(8.))
-                    .child(div().min_w_0().truncate().text_size(px(11.)).text_color(Theme::text_caption()).child(tr("上次提交 → 工作区 · 只读对比", "Last commit → Working tree · Read only")))
+                    .child(div().min_w_0().truncate().text_size(px(11.)).text_color(Theme::text_caption()).child(if preview.from_index {
+                        tr("暂存区 → 工作区 · 只读对比", "Index → Working tree · Read only")
+                    } else { tr("上次提交 → 工作区 · 只读对比", "Last commit → Working tree · Read only") }))
                     .when(preview.source.is_some(), |d| d.child(ui::secondary_button("git-diff-source", if p.source { tr("查看正文", "Show text") } else { tr("查看源码", "Show source") })
                         .on_click(cx.listener(|w, _, _, cx| { if let Some(p) = &mut w.git { p.source = !p.source; } cx.notify(); }))))));
-            if preview.binary {
+            if let Some(sides) = &preview.drawing {
+                diff = diff.child(drawing_comparison(sides, preview.from_index));
+            } else if preview.binary {
                 diff = diff.child(empty(tr("图片或附件内容已变更，不提供文本对比。", "Image or attachment changed. No text diff available.")));
             } else if added == 0 && removed == 0 {
                 diff = diff.child(empty(if !p.source && preview.source.as_ref().is_some_and(|source| !source.rows.is_empty()) {
@@ -314,4 +410,58 @@ fn tool(id: impl Into<ElementId>, tool: Tool, label: &'static str, enabled: bool
         .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
         .when(!enabled, |d| d.opacity(0.35))
         .on_click(|_, _, cx| cx.stop_propagation())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Change, Status, labels};
+    use fdl_core::git::ChangeDocument;
+
+    #[test]
+    fn deleted_resources_have_distinct_labels_without_filenames() {
+        let changes = ["Drawings/id/a.excalidraw", "Drawings/id/b.excalidraw", "Notes/id.xml", "quiet.json"]
+            .into_iter().map(|path| Change { path: path.into(), document: (path != "quiet.json").then(|| {
+                ChangeDocument { id: "id".into(), title: "Sketches".into(), parents: vec![] }.into()
+            }),
+                kind: 'D', staged: true, unstaged: false, auto_restore: false }).collect();
+        let status = Status { changes, ..Default::default() };
+        let rows = labels(&status).collect::<Vec<_>>();
+        assert!(rows[..3].iter().all(|(_, title, _)| title == "Sketches"));
+        assert_ne!(rows[0].2, rows[1].2);
+        for (change, title, detail) in rows {
+            let filename = change.path.rsplit('/').next().unwrap();
+            assert!(!title.contains(filename) && !detail.contains(filename));
+        }
+    }
+
+    #[test]
+    fn numbered_titles_do_not_collide_with_real_titles() {
+        let changes = [("a", "Sketch"), ("b", "Sketch"), ("c", "Sketch (1)")].into_iter().map(|(id, title)| {
+            let doc = ChangeDocument { id: id.into(), title: title.into(), parents: vec![] };
+            Change { path: format!("Notes/{id}.xml"), document: Some(doc.into()), kind: 'D', staged: false, unstaged: true, auto_restore: false }
+        }).collect();
+        let status = Status { changes, ..Default::default() };
+        assert_eq!(labels(&status).map(|(_, title, _)| title).collect::<Vec<_>>(), ["Sketch (2)", "Sketch (3)", "Sketch (1)"]);
+    }
+
+    #[test]
+    fn duplicate_titles_use_parents_then_disambiguate_siblings_and_number_each_owners_boards() {
+        let mut changes = vec![];
+        for (id, parent) in [("b", "West"), ("a", "West"), ("c", "East")] {
+            let doc = ChangeDocument { id: id.into(), title: "Sketch".into(), parents: vec!["Team".into(), parent.into()] };
+            for file in ["one", "two"] {
+                changes.push(Change { path: format!("Drawings/{id}/{file}.excalidraw"), document: Some(doc.clone().into()),
+                    kind: 'D', staged: false, unstaged: true, auto_restore: false });
+            }
+        }
+        let status = Status { changes, ..Default::default() };
+        let rows = labels(&status).collect::<Vec<_>>();
+        assert_eq!(rows[0].1, "Team › West › Sketch (2)");
+        assert_eq!(rows[2].1, "Team › West › Sketch (1)");
+        assert_eq!(rows[4].1, "Team › East › Sketch");
+        for pair in rows.as_chunks::<2>().0 {
+            assert_eq!(pair[0].1, pair[1].1);
+            assert!(pair[0].2.ends_with(" 1") && pair[1].2.ends_with(" 2"));
+        }
+    }
 }

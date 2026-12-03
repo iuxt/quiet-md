@@ -628,15 +628,23 @@ pub(crate) fn preview_png(root: &Path, d: &Drawing) -> Result<Vec<u8>> {
     DrawingScene::read(root, &d.source)?.png()
 }
 
-pub(super) fn preview_pixels(root: &Path, source: &str, preview: &str, edge: u32) -> Result<image::RgbaImage> {
+pub(super) fn preview_pixels(root: &Path, source: &str, preview: &str, edge: u32, prefer_source: bool) -> Result<image::RgbaImage> {
     let edge = if edge == 0 { MAX_PREVIEW_EDGE } else { edge.min(MAX_PREVIEW_EDGE) };
-    if !preview.is_empty() && let Ok(bytes) = legacy_png(root, preview)
-        && let Ok(mut im) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) {
+    let scene = || scene_pixels(root, source, edge);
+    let png = || -> Result<image::RgbaImage> {
+        let bytes = legacy_png(root, preview)?;
+        let mut im = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?;
         if im.width().max(im.height()) > edge { im = im.thumbnail(edge, edge); }
         let mut pixels = im.into_rgba8();
         for p in pixels.as_chunks_mut::<4>().0 { p.swap(0, 2); }
-        return Ok(pixels);
-    }
+        Ok(pixels)
+    };
+    if preview.is_empty() { return scene() }
+    // Git compares scene versions even when an external edit left the PNG untouched.
+    if prefer_source { scene().or_else(|error| png().map_err(|_| error)) } else { png().or_else(|_| scene()) }
+}
+
+fn scene_pixels(root: &Path, source: &str, edge: u32) -> Result<image::RgbaImage> {
     let doc = DrawingScene::read(root, source)?;
     let raster = export::rasterize_pixels(&doc.svg(), PREVIEW_SCALE, edge).map_err(|s| anyhow!(s))?;
     let (w, h) = (raster.width(), raster.height());
@@ -755,6 +763,23 @@ mod tests {
             assert_eq!(raw["elements"][0]["text"], text);
             assert_eq!(raw["files"], json!({}));
         }
+    }
+
+    #[test]
+    fn git_preview_prefers_the_scene_but_can_fall_back_to_the_saved_png() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut doc = DrawingScene::new();
+        doc.scene.elements.push(quiet_excalidraw::factory::new_rectangle(0., 0., 120., 40., &ElementOptions::default()));
+        std::fs::write(root.join("board.excalidraw"), doc.json().unwrap()).unwrap();
+        image::RgbaImage::new(2, 3).save(root.join("old.png")).unwrap();
+        let render = |prefer_source| preview_pixels(root, "board.excalidraw", "old.png", 128, prefer_source).unwrap();
+        let old = render(false);
+        assert_eq!(old.dimensions(), (2, 3));
+        assert_eq!(render(true), preview_pixels(root, "board.excalidraw", "", 128, true).unwrap());
+        assert_ne!(render(true).dimensions(), old.dimensions());
+        std::fs::write(root.join("board.excalidraw"), b"invalid").unwrap();
+        assert_eq!(render(true), old);
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub struct Pointer { pub oid: String, pub size: u64 }
 
 impl Pointer {
     pub fn of(bytes: &[u8]) -> Self { Self { oid: format!("{:x}", Sha256::digest(bytes)), size: bytes.len() as u64 } }
+    pub(super) fn drawing_source(&self) -> String { format!("git-lfs:{}:{}", self.oid, self.size) }
     pub fn text(&self) -> String { format!("{VERSION}oid sha256:{}\nsize {}\n", self.oid, self.size) }
     pub(super) fn from_parts(oid: &str, size: u64) -> Result<Self> {
         ensure!(oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "无效的 LFS 对象标识");

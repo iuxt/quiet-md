@@ -54,10 +54,10 @@ impl SharedStore {
     pub fn version_diff(&self, id: &str, name: &str, baseline: Option<&str>) -> Result<Vec<fdl_core::diff::Line>> { self.0.borrow().version_diff(id, name, baseline) }
     pub fn version_document(&self, id: &str, name: &str) -> Result<Document> { self.0.borrow().version_document(id, name) }
     pub fn version_copy_document(&self, id: &str, name: &str) -> Result<Document> { self.0.borrow().version_copy_document(id, name) }
-    pub fn set_version_label(&self, id: &str, name: &str, label: Option<&str>) -> Result<()> { self.0.borrow().set_version_label(id, name, label) }
+    pub fn set_version_label(&self, id: &str, name: &str, label: Option<&str>) -> Result<()> { self.0.borrow_mut().set_version_label(id, name, label) }
     pub fn delete_version(&self, id: &str, name: &str) -> Result<()> { self.0.borrow().delete_version(id, name) }
     pub fn restore_version(&mut self, id: &str, name: &str) -> Result<Document> { self.0.borrow_mut().restore_version(id, name) }
-    pub fn save_version_now(&self, id: &str) -> Result<bool> { self.0.borrow().save_version_now(id) }
+    pub fn save_version_now(&self, id: &str) -> Result<bool> { self.0.borrow_mut().save_version_now(id) }
     pub fn rename(&mut self, id: &str, title: &str) -> Result<Meta> { self.0.borrow_mut().rename(id, title) }
     pub fn touch(&mut self, id: &str) -> Option<Meta> { self.0.borrow_mut().touch(id) }
     pub fn create_from_in(&mut self, doc: &Document, parent: Option<&str>) -> Result<String> { self.0.borrow_mut().create_from_in(doc, parent) }

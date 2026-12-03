@@ -92,7 +92,7 @@ fn render_block(b: &crate::model::Block, inherited: Hsla, quote: bool, list: (bo
         BlockKind::Drawing(d) => {
             let w = (d.width as f32 / 2.).clamp(32., 640.);
             let h = (w * d.height as f32 / d.width as f32).clamp(42., 420.);
-            let preview = crate::editor::image::drawing_picture(d, w.max(h));
+            let preview = crate::editor::image::git_drawing_picture(&d.source, &d.preview, w.max(h));
             return node.child(div().w(px(w)).h(px(h)).max_w_full().rounded(px(RADIUS)).overflow_hidden()
                 .child(preview)).into_any_element();
         }

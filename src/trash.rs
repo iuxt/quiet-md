@@ -1,11 +1,10 @@
-//! 回收站 page and the confirmation dialogs (删除, 恢复).
-//! Deleted pages stay in the library until restored; each row includes
-//! the child pages that went with it.
+//! 回收站 page and confirmation dialogs. Each row includes the child pages
+//! that went with it.
 
-use crate::app::{Confirm, Workspace};
+use crate::app::{Confirm, View, Workspace};
 use crate::settings::display_title;
 use crate::search::doc_icon_named;
-use crate::store::TrashEntry;
+use crate::store::{Entry, TrashEntry};
 pub(crate) use crate::ui::{close_button, dialog, list_header_text, list_line, menu_label, primary_button, row_hover, scrim, secondary_button};
 use crate::theme::{self, Theme, craft};
 use crate::ui::{ROW_RADIUS, TipExt, TitleBarExt, icon, popover, ui_para, ui_text};
@@ -105,6 +104,8 @@ impl Workspace {
             .child(icon("chevron-right", 12., Theme::icon()))
             .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(ui_text(title)));
         page_header_with(self, crumbs, 18., cx)
+            .child(crate::ui::header_icon("trash-purge", "bin").tip(crate::settings::text("永久删除"), None)
+                .on_click(cx.listener(|w, _, _, cx| { w.confirm = w.current.clone().map(Confirm::PermanentlyDelete); cx.notify(); })))
             .child(crate::ui::header_icon("trash-history", "restore").tip(crate::settings::tr("版本历史", "Version history"), None)
                 .on_click(cx.listener(|w, _, window, cx| {
                     if let Some(id) = w.current.clone() { w.open_history(&id, window, cx); }
@@ -242,6 +243,7 @@ impl Workspace {
         let (id, pos, corner) = self.trash_menu.clone()?;
         let open_id = id.clone();
         let history_id = id.clone();
+        let restore_id = id.clone();
         // The context menu: 32pt rows on the quiet hover fill.
         let item = |key: &'static str, ic: &'static str, label: &'static str, color: Hsla| {
             let g = SharedString::from(key);
@@ -269,7 +271,12 @@ impl Workspace {
             })))
             .child(item("tm-restore", "restore", crate::settings::text("恢复"), Theme::text()).on_click(cx.listener(move |w, _, _, cx| {
                 w.trash_menu = None;
-                w.confirm = Some(Confirm::Restore(id.clone()));
+                w.confirm = Some(Confirm::Restore(restore_id.clone()));
+                cx.notify();
+            })))
+            .child(item("tm-purge", "bin", crate::settings::text("永久删除"), Theme::danger()).on_click(cx.listener(move |w, _, _, cx| {
+                w.trash_menu = None;
+                w.confirm = Some(Confirm::PermanentlyDelete(id.clone()));
                 cx.notify();
             })));
         Some(
@@ -302,6 +309,58 @@ impl Workspace {
         self.remember_files(file_before, crate::settings::tr("恢复", "Restore"));
     }
 
+    fn permanently_delete_doc(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_history.busy || self.tree_writes_pending() { return; }
+        let Some(guard) = self.store.begin_file_task() else { return };
+        let mut writer = self.store.tree_writer();
+        let task = cx.background_executor().spawn(async move {
+            let result = writer.permanently_delete(&id);
+            let entries = writer.list(); let trash = writer.list_trash();
+            let warnings = writer.take_warnings();
+            (result, entries, trash, warnings, writer)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, entries, trash, mut warnings, writer) = task.await;
+            let _ = this.update_in(cx, |w, window, cx| {
+                w.store.receive_tree(writer);
+                drop(guard);
+                let deleted = result.as_deref().unwrap_or_default();
+                w.refresh_after_purge(&entries, &trash, deleted, window, cx);
+                for peer in cx.windows().into_iter().filter(|h| h.window_id() != window.window_handle().window_id()).filter_map(|h| h.downcast::<Workspace>()) {
+                    let _ = peer.update(cx, |w, window, cx| w.refresh_after_purge(&entries, &trash, deleted, window, cx));
+                }
+                match result {
+                    Ok(_) if warnings.is_empty() => w.show_toast(crate::settings::tr("已永久删除", "Permanently deleted"), cx),
+                    Ok(_) => {},
+                    Err(e) => {
+                        let detail = e.chain().map(|cause| crate::settings::diagnostic(&cause.to_string())).collect::<Vec<_>>().join(": ");
+                        warnings.insert(0, crate::localized_format!("永久删除失败：{}", "Could not permanently delete the document: {}", detail));
+                    }
+                }
+                w.show_store_warnings_from(&warnings, cx);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn refresh_after_purge(&mut self, entries: &[Entry], trash: &[TrashEntry], ids: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        self.entries = entries.to_vec(); self.trash = trash.to_vec();
+        self.forget_file_history_for(ids);
+        if self.trash_menu.as_ref().is_some_and(|(id, _, _)| ids.contains(id)) { self.trash_menu = None; }
+        if matches!(&self.confirm, Some(Confirm::Restore(id) | Confirm::PermanentlyDelete(id)) if ids.contains(id)) { self.confirm = None; }
+        if self.trash_document && self.current.as_ref().is_some_and(|id| ids.contains(id)) {
+            self.close_history(cx);
+            self.leave_document(window, cx);
+            if self.view == View::Doc {
+                self.show_view(View::Trash, cx);
+                self.close_search(window, cx);
+                window.focus(&self.focus);
+            }
+        }
+        self.prune_tabs(); self.sort(); self.sync_sub_pages(cx);
+        cx.notify();
+    }
+
     fn show_store_warnings(&mut self, cx: &mut Context<Self>) {
         self.show_store_warnings_from(&self.store.take_warnings(), cx);
     }
@@ -325,6 +384,7 @@ impl Workspace {
                 .find(|e| e.id == id)
                 .map(|e| display_title(&e.title))
                 .or_else(|| self.trash.iter().find(|t| t.id == id).map(|t| display_title(&t.title)))
+                .or_else(|| self.store.trash_meta(id).and_then(|m| m.name).map(|title| display_title(&title)))
                 .unwrap_or_default()
         };
         let (title, body, action, danger) = match c {
@@ -337,9 +397,14 @@ impl Workspace {
                 true,
             ),
             Confirm::Restore(_) => (crate::settings::text("确认恢复？").to_string(), crate::settings::text("确认后将恢复至原位置").to_string(), crate::settings::text("恢复"), false),
+            Confirm::PermanentlyDelete(id) => (
+                crate::localized_format!("永久删除「{}」？", "Permanently delete “{}”?", title_of(id)),
+                crate::settings::tr("此文档及同次移入回收站的子文档会连同资源和本地版本从磁盘删除。此操作无法撤销。", "This will delete the document, any descendants moved to Trash with it, and their assets and local versions from disk. This action cannot be undone.").to_string(),
+                crate::settings::text("永久删除"), true,
+            ),
             Confirm::GitDiscard(path) => (
                 crate::settings::tr("丢弃这个文件的修改？", "Discard changes to this file?").to_string(),
-                crate::localized_format!("将丢弃 {} 未暂存的修改，已暂存的内容会保留。新增文件会被删除，新增文章也会从清单移除。此操作无法撤销。", "Unstaged changes to {} will be discarded; staged content is kept. New files are deleted and new notes are removed from the manifest. This cannot be undone.", path),
+                crate::localized_format!("将丢弃 {} 未暂存的修改，已暂存的内容会保留。新增文件会被删除，新增文章也会从清单移除。此操作无法撤销。", "Unstaged changes to {} will be discarded; staged content is kept. New files are deleted and new notes are removed from the manifest. This cannot be undone.", self.git_change_label(path)),
                 crate::settings::tr("丢弃修改", "Discard changes"), true,
             ),
             Confirm::Refs { show: false, .. } => (
@@ -438,6 +503,7 @@ impl Workspace {
                                 w.delete_docs(&ids, window, cx);
                             }
                             Confirm::Restore(id) => w.restore_doc(&id, window, cx),
+                            Confirm::PermanentlyDelete(id) => w.permanently_delete_doc(id, window, cx),
                             Confirm::GitDiscard(path) => w.git_action(crate::git::Action::Discard(path), window, cx),
                             Confirm::Refs { show, no_ask } => {
                                 if no_ask {

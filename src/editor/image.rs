@@ -212,7 +212,7 @@ fn ms() -> u64 { START.elapsed().as_millis() as u64 }
 
 enum Work {
     File(Arc<Path>, u32),
-    Drawing(PathBuf, String, String, u32),
+    Drawing(PathBuf, String, String, u32, bool),
     Asset(std::pin::Pin<Box<dyn std::future::Future<Output = Decoded> + Send>>),
 }
 struct Job { seq: u64, work: Work, slot: std::sync::Weak<()>, wanted: Arc<AtomicU64>, window: WindowId, out: Arc<async_lock::OnceCell<Option<Decoded>>> }
@@ -227,7 +227,7 @@ async fn run_next() {
     let skip = job.slot.strong_count() == 0 || job.wanted.load(Ordering::Relaxed) < frame;
     let d = if skip { None } else { Some(match job.work {
         Work::File(p, c) => decode(&p, c),
-        Work::Drawing(root, source, legacy, edge) => super::drawing_scene::preview_pixels(&root, &source, &legacy, edge)
+        Work::Drawing(root, source, legacy, edge, prefer_source) => super::drawing_scene::preview_pixels(&root, &source, &legacy, edge, prefer_source)
             .map(|data| Arc::new(RenderImage::new(vec![image::Frame::new(data)]))).map_err(Into::into),
         Work::Asset(fut) => fut.await,
     }) };
@@ -302,13 +302,21 @@ pub fn picture(path: &Path, long: f32) -> Img {
 
 /// Include the file stamp so an in-place drawing save replaces its cached raster.
 pub(crate) fn drawing_picture(d: &Drawing, long: f32) -> Img {
+    drawing_source_picture(&d.source, &d.preview, long, false)
+}
+
+pub(crate) fn git_drawing_picture(source: &str, preview: &str, long: f32) -> Img {
+    drawing_source_picture(source, preview, long, true)
+}
+
+fn drawing_source_picture(source: &str, preview: &str, long: f32, prefer_source: bool) -> Img {
     let edge = cap(long * SCALE.with(|s| s.get()));
     let root = Store::root_dir();
-    let stamp = (!d.source.starts_with("git-lfs:")).then(|| {
-        let metadata = root.join(&d.source).metadata().ok()?;
+    let stamp = (!source.starts_with("git-lfs:")).then(|| {
+        let metadata = root.join(source).metadata().ok()?;
         Some((metadata.modified().ok()?, metadata.len()))
     }).flatten();
-    let source = serde_json::to_string(&(root.to_string_lossy(), &d.source, &d.preview, stamp)).expect("drawing cache key is serializable");
+    let source = serde_json::to_string(&(root.to_string_lossy(), source, preview, stamp, prefer_source)).expect("drawing cache key is serializable");
     let uri = SharedUri::from(format!("drawing:{edge}:{source}"));
     doc_picture(uri).size_full().object_fit(ObjectFit::Contain).with_fallback(|| {
         div().size_full().flex().justify_center().items_center().bg(Theme::bg_overlay()).text_color(Theme::text_caption()).child("Excalidraw").into_any_element()
@@ -512,8 +520,8 @@ fn key_of(r: &Resource) -> Option<(Arc<Path>, u32)> {
 fn drawing_work(r: &Resource) -> Option<Work> {
     let Resource::Uri(u) = r else { return None };
     let (edge, json) = u.strip_prefix("drawing:")?.split_once(':')?;
-    let (root, source, legacy, _): (_, _, _, Option<(std::time::SystemTime, u64)>) = serde_json::from_str(json).ok()?;
-    Some(Work::Drawing(root, source, legacy, edge.parse().ok()?))
+    let (root, source, legacy, _, prefer_source): (_, _, _, Option<(std::time::SystemTime, u64)>, _) = serde_json::from_str(json).ok()?;
+    Some(Work::Drawing(root, source, legacy, edge.parse().ok()?, prefer_source))
 }
 
 impl ImageCache for DocImages {

@@ -85,6 +85,12 @@ impl Workspace {
         self.file_history.redo.retain(|r| r.token != token);
     }
 
+    pub(crate) fn forget_file_history_for(&mut self, ids: &[String]) {
+        let keep = |r: &Record| !r.changes.iter().any(|c| ids.contains(&c.id));
+        self.file_history.undo.retain(keep);
+        self.file_history.redo.retain(keep);
+    }
+
     pub(crate) fn capture_file_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.drawing_open(cx) || self.rename.is_some() || self.search_open || self.move_dlg.is_some()
             || (!self.file_history.prefer_files && self.view == View::Doc) { return; }

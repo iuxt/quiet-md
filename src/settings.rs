@@ -1524,6 +1524,13 @@ fn diagnostic_for(message: &str, english: bool) -> String {
         ("不能移动到自身或子文档中", "A document cannot move under itself or one of its descendants."),
         ("目标文档不存在", "The destination document does not exist."),
         ("正文文件不存在：{}", "Could not find the document body at {}"),
+        ("回收站中没有这篇文档", "This document is no longer in Trash."),
+        ("文档路径类型无效：{}", "Unexpected file type at {}"),
+        ("无法移动文件：{} → {}", "Could not move {} to {}"),
+        ("待删除目录无效：{}", "Invalid pending deletion directory: {}"),
+        ("待恢复文件的原路径已存在：{}", "Could not return a pending file because {} already exists."),
+        ("无法恢复待删除的文件：{}", "Could not return files pending deletion: {}"),
+        ("无法清理待删除的文件：{}", "Could not remove files pending deletion: {}"),
         ("文档有后来新增的子文档，不能撤销创建", "The document has newer child documents. Move them before undoing creation."),
     ];
     for (source, target) in TEMPLATES {

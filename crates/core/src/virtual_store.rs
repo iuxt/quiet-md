@@ -32,6 +32,9 @@ impl Store {
             *cache = Some(ManifestCache { bytes, manifest: manifest.clone() });
             manifest
         };
+        for warning in self.recover_purge(&manifest)? {
+            if !self.warnings.contains(&warning) { self.warnings.push(warning); }
+        }
         let local = self.read_local();
         let mut index = manifest.index();
         for (id, m) in &mut index { m.opened = local.opened.get(id).copied().unwrap_or(0); }

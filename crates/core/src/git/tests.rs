@@ -998,6 +998,111 @@ fn change_previews_compare_managed_text_and_keep_binary_assets_out() {
 }
 
 #[test]
+fn change_previews_follow_drawing_versions_through_permanent_deletion() {
+    use crate::{diff::Kind, model::{Block, BlockKind}, store::read_drawing_asset};
+    let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
+    let repo = lib.git(); configure(&repo, &Library::new().0);
+    let mut document = doc("Design");
+    let id = store.create_from(&document).unwrap();
+    let path = format!("Notes/{id}.xml");
+    let drawing = Store::save_drawing(&lib.0, &id, b"original", 400, 200).unwrap();
+    let board = drawing.source.clone();
+    let mut quote = Block::new(BlockKind::Quote, RichText::default());
+    quote.children.push(Block::new(BlockKind::Drawing(drawing), RichText::default()));
+    document.blocks = vec![quote];
+    store.save(&id, &document).unwrap();
+    let read = |src: &str| read_drawing_asset(&lib.0, src, 1024).unwrap();
+    let drawings = || repo.change_preview(&path).unwrap().formatted.unwrap().into_rows().filter_map(|row| {
+        let BlockKind::Drawing(d) = &row.content.children.first()?.kind else { return None };
+        Some((row.kind, read(&d.source)))
+    }).collect::<Vec<_>>();
+    let added = repo.change_preview(&board).unwrap();
+    assert!(!added.from_index);
+    assert_eq!(added.title, "Design");
+    assert_eq!(added.drawing.unwrap(), [None, Some(board.clone())]);
+    repo.commit("initial").unwrap();
+    assert!(drawings().is_empty());
+
+    // Identical XML, including dimensions. Only the scene changed.
+    Store::update_drawing(&lib.0, &id, &board, &Pointer::of(b"original"), b"edited", 400, 200).unwrap();
+    let status = repo.status().unwrap();
+    assert_eq!(status.visible_changes().map(|c| c.path.as_str()).collect::<Vec<_>>(), [board.as_str()]);
+    let [old, new] = repo.change_preview(&board).unwrap().drawing.unwrap();
+    assert_eq!(read(&old.unwrap()), b"original");
+    assert_eq!(read(&new.unwrap()), b"edited");
+    assert_eq!(drawings(), [(Kind::Removed, b"original".to_vec()), (Kind::Added, b"edited".to_vec())]);
+    assert!(repo.change_preview(&path).unwrap().source.unwrap().is_empty());
+    // A staged LFS placeholder also resolves to pixels through its cached object.
+    repo.stage(&board).unwrap();
+    std::fs::write(lib.0.join(&board), Pointer::of(b"edited").text()).unwrap();
+    let [old, new] = repo.change_preview(&board).unwrap().drawing.unwrap();
+    assert_eq!(read(&old.unwrap()), b"original");
+    assert_eq!(read(&new.unwrap()), b"edited");
+    assert_eq!(drawings(), [(Kind::Removed, b"original".to_vec()), (Kind::Added, b"edited".to_vec())]);
+    std::fs::write(lib.0.join(&board), b"edited").unwrap();
+    store.rename(&id, "Review").unwrap();
+    assert_eq!(repo.status().unwrap().changes.iter().find(|c| c.path == board).unwrap().document.as_ref().map(|d| d.title.as_str()), Some("Review"));
+
+    store.delete(&id).unwrap();
+    repo.commit("in trash").unwrap();
+    store.permanently_delete(&id).unwrap();
+    repo.stage_all().unwrap();
+    let status = repo.status().unwrap();
+    for file in [&path, &board] {
+        let change = status.visible_changes().find(|c| &c.path == file).unwrap();
+        assert_eq!((change.kind, change.document.as_ref().map(|d| d.title.as_str())), ('D', Some("Review")));
+        assert_eq!(repo.change_preview(file).unwrap().title, "Review");
+    }
+    let [old, new] = repo.change_preview(&board).unwrap().drawing.unwrap();
+    assert!(new.is_none());
+    assert_eq!(read(&old.unwrap()), b"edited");
+    assert_eq!(drawings(), [(Kind::Removed, b"edited".to_vec())]);
+    assert!(!lib.0.join(&board).exists() && !lib.0.join(".quiet/git-preview").exists());
+}
+
+#[test]
+fn staged_then_purged_note_uses_index_for_breadcrumb_body_and_drawing() {
+    use crate::{diff::Kind, model::{Block, BlockKind}, store::read_drawing_asset};
+    let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
+    let repo = lib.git(); configure(&repo, &Library::new().0);
+    let parent = store.create_from(&doc("Original folder")).unwrap();
+    repo.commit("before adding the note").unwrap();
+    let mut note = doc("Sketch");
+    let id = store.create_from_in(&note, Some(&parent)).unwrap();
+    let drawing = Store::save_drawing(&lib.0, &id, b"staged scene", 400, 200).unwrap();
+    let board = drawing.source.clone();
+    note.blocks = vec![Block::new(BlockKind::Drawing(drawing), RichText::default())];
+    store.save(&id, &note).unwrap();
+    repo.stage_all().unwrap();
+    store.rename(&parent, "Moved folder").unwrap();
+    store.delete(&id).unwrap();
+    store.permanently_delete(&id).unwrap();
+
+    let path = format!("Notes/{id}.xml");
+    let status = repo.status().unwrap();
+    for file in [&path, &board] {
+        let change = status.visible_changes().find(|c| &c.path == file).unwrap();
+        assert!(change.staged && change.unstaged);
+        let doc = change.document.as_ref().unwrap();
+        assert_eq!(doc.id, id);
+        assert_eq!(doc.parents, ["Original folder"]);
+        let preview = repo.change_preview(file).unwrap();
+        assert!(preview.from_index);
+        assert_eq!(preview.title, "Sketch");
+    }
+    let [old, new] = repo.change_preview(&board).unwrap().drawing.unwrap();
+    assert!(new.is_none());
+    let old = old.unwrap();
+    assert_eq!(read_drawing_asset(&lib.0, &old, 1024).unwrap(), b"staged scene");
+    let body = repo.change_preview(&path).unwrap();
+    let row = body.formatted.unwrap().into_rows().find(|r| matches!(r.content.kind, BlockKind::Drawing(_))).unwrap();
+    assert_eq!(row.kind, Kind::Removed);
+    let BlockKind::Drawing(d) = row.content.kind else { unreachable!() };
+    assert_eq!(d.source, old);
+    assert!(!lib.0.join(&board).exists());
+}
+
+#[test]
 fn change_previews_report_edits_after_1200_lines_and_blocks() {
     use crate::diff::Kind::{Added, Removed, Same};
     use std::fmt::Write as _;

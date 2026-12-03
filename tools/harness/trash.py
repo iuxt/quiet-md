@@ -103,4 +103,62 @@ for path in (source / ".quiet/history-trash" / xml).iterdir():
     assert (lib / ".quiet/history-trash" / xml / path.name).read_bytes() == path.read_bytes()
 assert (lib / ".quiet/history" / md / "1794700000000-aaaaaaaa.md").read_text().startswith("# Earlier Markdown")
 assert "panicked" not in (run / "log").read_text()
-print(f"Trashed parent documents, read-only XML/Markdown, history copy and editing after restore verified; screenshots: {run}")
+
+keep = "55555555-5555-4555-8555-555555555555"
+keep_body = "<title>Keep in Trash</title>\n<p>Cancel permanent deletion.</p>\n"
+(source / "Notes" / f"{keep}.xml").write_text(keep_body)
+kept = deleted(keep, "Keep in Trash")
+kept["deletedAt"] = "2026-11-15T03:33:20Z"
+(source / "quiet.json").write_text(json.dumps(dict(version=4, notes=[], trash=[*trash, kept])))
+for id in [folder, nested, xml, md, keep]:
+    for directory in ["Images", "Files", "Drawings"]:
+        owned = source / directory / id
+        owned.mkdir(parents=True)
+        (owned / "original.txt").write_text(id)
+script.write_text("""resize 1200 900
+wait 800
+click 217 875
+wait 350
+rclick 430 165
+wait 300
+click 500 284
+wait 300
+click 570 505
+wait 350
+click 430 109
+wait 300
+click 420 315
+wait 300
+click 420 315
+wait 300
+click 1053 24
+wait 300
+shot child-delete-confirm
+click 700 505
+wait 600
+shot child-deleted
+rclick 430 109
+wait 300
+shot trash-menu
+click 500 228
+wait 300
+shot branch-delete-confirm
+click 700 505
+wait 600
+shot branch-deleted
+""")
+purged = work / "purged"
+subprocess.run([sys.executable, str(here / "run.py"), str(script), str(source), str(purged)],
+               check=True, timeout=60, env=dict(os.environ, FDL_NOBLINK="1"))
+lib = purged / "lib"
+manifest = json.loads((lib / "quiet.json").read_text())
+assert not manifest["notes"] and [t["id"] for t in manifest["trash"]] == [keep], manifest
+assert list((lib / "Notes").iterdir()) == [lib / "Notes" / f"{keep}.xml"]
+assert (lib / "Notes" / f"{keep}.xml").read_text() == keep_body
+for directory in ["Images", "Files", "Drawings"]:
+    assert list((lib / directory).iterdir()) == [lib / directory / keep]
+    assert (lib / directory / keep / "original.txt").read_text() == keep
+assert not list((lib / ".quiet/history-trash").iterdir())
+assert not (lib / ".quiet/purge").exists()
+assert "panicked" not in (purged / "log").read_text()
+print(f"Trash navigation, history, restore, and permanent deletion verified; screenshots: {run} and {purged}")

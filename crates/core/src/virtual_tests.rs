@@ -395,6 +395,62 @@ fn trash_keeps_bodies_metadata_and_history_until_restored() {
 }
 
 #[test]
+fn permanently_delete_removes_owned_files_and_preserves_git_history() {
+    use crate::git::{Config, LibraryRepo};
+    let lib = Library::new(); let mut store = lib.open();
+    let parent = store.create_from(&doc("Parent")).unwrap();
+    let child = store.create_markdown_in(&doc("Child"), "---\nkeep: true\n---\n", Some(&parent)).unwrap();
+    let separate = store.create_from_in(&doc("Previously trashed"), Some(&parent)).unwrap();
+    let live = store.create_from(&doc("Live")).unwrap();
+    let mut peer = lib.open();
+    assert!(peer.permanently_delete(&live).is_err());
+    for id in [&parent, &child, &separate, &live] {
+        assert!(store.save_version_now(id).unwrap());
+        for dir in RESOURCE_DIRS {
+            let owned = lib.0.join(dir).join(id);
+            std::fs::create_dir_all(&owned).unwrap();
+            std::fs::write(owned.join("original.txt"), format!("{dir}/{id}")).unwrap();
+        }
+    }
+    store.delete(&separate).unwrap(); store.delete(&parent).unwrap();
+    // Include a snapshot still in its original directory after a partial move.
+    let history = store.history_base().join("history").join(&child);
+    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+    std::fs::rename(store.history_base().join("history-trash").join(&child), &history).unwrap();
+    store.enable_git().unwrap();
+    let repo = LibraryRepo::open(&lib.0).unwrap();
+    repo.configure(&Config { name: "Test".into(), email: "test@example.invalid".into(), ..Default::default() }).unwrap();
+    let commit = store.git_commit("Before deletion").unwrap().unwrap();
+    let paths = [&parent, &child].map(|id| store.trash_path(id));
+    let version = store.versions(&parent).remove(0);
+
+    assert_eq!(peer.permanently_delete(&parent).unwrap(), [parent.clone(), child.clone()]);
+    assert!(store.set_version_label(&parent, &version.name, Some("Stale label")).is_err());
+    assert!(store.save_version_now(&parent).is_err());
+    assert!(paths.iter().all(|path| !path.exists()));
+    for id in [&parent, &child] {
+        for dir in RESOURCE_DIRS.into_iter().chain([".quiet/history", ".quiet/history-trash"]) {
+            assert!(!lib.0.join(dir).join(id).exists());
+        }
+    }
+    assert!(!lib.0.join(".quiet/purge").exists());
+    let mut reopened = lib.open();
+    assert_eq!(reopened.list()[0].id, live);
+    assert_eq!(reopened.list_trash()[0].id, separate);
+    assert!(reopened.restore(&parent).is_err());
+    assert!(reopened.load_trash(&separate).is_ok());
+    assert_eq!(reopened.versions(&separate).len(), 1);
+    for id in [&separate, &live] {
+        for dir in RESOURCE_DIRS { assert!(lib.0.join(dir).join(id).join("original.txt").is_file()); }
+    }
+    assert!(reopened.git_commit("Permanently delete branch").unwrap().is_some());
+    assert!(repo.revision(&commit, &parent).is_ok());
+    let asset = format!("Images/{parent}/original.txt");
+    let previous = repo.revision_asset(&commit, &asset).unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(lib.0.join(previous)).unwrap(), format!("Images/{parent}"));
+}
+
+#[test]
 fn trash_changes_only_metadata_and_never_readopts_bodies() {
     for markdown in [false, true] {
         let lib = Library::new(); let mut a = lib.open(); let mut b = lib.open();

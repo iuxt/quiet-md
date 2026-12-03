@@ -12,7 +12,7 @@ mod changes;
 mod settings;
 mod staging;
 mod sync;
-pub use changes::ChangePreview;
+pub use changes::{ChangeDocument, ChangePreview};
 pub use lfs::Pointer;
 pub(crate) use staging::CommitScope;
 pub use sync::CommitAndPush;
@@ -78,7 +78,7 @@ pub struct Config {
     pub auto_pull_minutes: u32,
 }
 #[derive(Clone, Debug)]
-pub struct Change { pub path: String, pub kind: char, pub staged: bool, pub unstaged: bool, pub auto_restore: bool }
+pub struct Change { pub path: String, pub document: Option<std::sync::Arc<ChangeDocument>>, pub kind: char, pub staged: bool, pub unstaged: bool, pub auto_restore: bool }
 #[derive(Clone, Debug, Default)]
 pub struct Status { pub branch: String, pub remote: String, pub head: Option<String>, pub changes: Vec<Change>, pub ahead: usize, pub behind: usize }
 impl Status {
@@ -214,7 +214,12 @@ impl LibraryRepo {
         let working = self.read_worktree(false)?;
         let after = self.repo.find_tree(working.id)?;
         let index = self.index_tree()?;
-        let changes = self.changes_between(before.as_ref(), &index, &after)?;
+        let mut changes = self.changes_between(before.as_ref(), &index, &after)?;
+        if !changes.is_empty() {
+            let ids = changes.iter().filter_map(|c| changes::owner(&c.path)).collect();
+            let docs = self.change_documents([Some(&after), before.as_ref(), Some(&index)], ids);
+            for change in &mut changes { change.document = changes::owner(&change.path).and_then(|id| docs.get(id).cloned()); }
+        }
         Ok((Status { branch: config.branch, remote: config.remote, head: head.map(|c| c.id().to_string()), changes, ..Default::default() }, working))
     }
 
@@ -264,7 +269,7 @@ impl LibraryRepo {
             for delta in self.repo.diff_tree_to_tree(from, Some(to), None)?.deltas() {
                 let path = delta.new_file().path().or_else(|| delta.old_file().path()).context("Git 变更缺少路径")?.to_string_lossy().into_owned();
                 let blank_only = !is_asset_path(&path) && !is_xml_note(&path) && self.blank_line_delta(&path, &delta)?;
-                let change = changes.entry(path.clone()).or_insert(Change { path, kind: 'M', staged: false, unstaged: false, auto_restore: true });
+                let change = changes.entry(path.clone()).or_insert(Change { path, document: None, kind: 'M', staged: false, unstaged: false, auto_restore: true });
                 change.auto_restore &= blank_only;
                 change.kind = match delta.status() { git2::Delta::Added => 'A', git2::Delta::Deleted => 'D', _ => 'M' };
                 if staged { change.staged = true; } else { change.unstaged = true; }
@@ -566,7 +571,7 @@ impl LibraryRepo {
     }
 
     pub(super) fn revision_drawing_asset(&self, commit: &str, source: &str) -> Result<Option<String>> {
-        Ok(self.revision_asset_pointer(commit, source)?.map(|(_, p)| format!("git-lfs:{}:{}", p.oid, p.size)))
+        Ok(self.revision_asset_pointer(commit, source)?.map(|(_, p)| p.drawing_source()))
     }
 
     pub(super) fn read_drawing_asset(&self, oid: &str, size: &str, limit: u64) -> Result<Vec<u8>> {

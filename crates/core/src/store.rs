@@ -21,6 +21,7 @@ use crate::manifest::{FILE, Manifest, NOTES};
 pub use assets::{copy_attachment, linked_asset_path, markdown_asset_dir, write_image};
 pub(crate) use assets::{absolute_asset_suffix, explicit_owner, relative_asset_path};
 #[path = "virtual_store.rs"] mod virtual_store;
+#[path = "purge.rs"] mod purge;
 #[cfg(test)] #[path = "virtual_tests.rs"] mod virtual_tests;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1283,12 +1284,16 @@ impl Store {
         self.restore_under_lock(id)
     }
 
-    fn restore_under_lock(&mut self, id: &str) -> Result<bool> {
+    fn trash_group(&self, id: &str) -> Result<Vec<String>> {
         let saved = self.trash.get(id).context("回收站中没有这篇文档")?;
         let root = saved.root.as_deref().unwrap_or(id);
-        let group = subtree(id, self.trash.iter().filter(|(key, t)| t.root.as_deref().unwrap_or(key) == root)
-            .map(|(key, t)| (key, t.meta.parent.as_ref())));
-        let moved = saved.meta.parent.as_ref().is_some_and(|p| !self.index_has(p));
+        Ok(subtree(id, self.trash.iter().filter(|(key, t)| t.root.as_deref().unwrap_or(key) == root)
+            .map(|(key, t)| (key, t.meta.parent.as_ref()))))
+    }
+
+    fn restore_under_lock(&mut self, id: &str) -> Result<bool> {
+        let group = self.trash_group(id)?;
+        let moved = self.trash[id].meta.parent.as_ref().is_some_and(|p| !self.index_has(p));
         let mut index = self.index.clone();
         let mut trash = self.trash.clone();
         for key in &group {
@@ -1391,8 +1396,11 @@ impl Store {
     }
 
     /// 命名版本: set or clear a snapshot's name.
-    pub fn set_version_label(&self, id: &str, name: &str, label: Option<&str>) -> Result<()> {
-        crate::versions::set_label(&self.history_base(), id, name, label, self.trash.contains_key(id))
+    pub fn set_version_label(&mut self, id: &str, name: &str, label: Option<&str>) -> Result<()> {
+        let _lock = self.begin_write()?;
+        let trashed = self.trash.contains_key(id);
+        anyhow::ensure!(trashed || self.index.contains_key(id), "文档不存在");
+        crate::versions::set_label(&self.history_base(), id, name, label, trashed)
     }
 
     /// Restore under the save lock, protecting the previous body before replacement.
@@ -1409,8 +1417,10 @@ impl Store {
     /// 手动保存版本: bypass the interval, still capped by the retention limit.
     /// `false` means the text matched the newest snapshot, so nothing was
     /// written — the caller can say so instead of silently doing nothing.
-    pub fn save_version_now(&self, id: &str) -> Result<bool> {
+    pub fn save_version_now(&mut self, id: &str) -> Result<bool> {
+        let _lock = self.begin_write()?;
         anyhow::ensure!(!self.trash.contains_key(id), "回收站文档恢复后才能编辑");
+        anyhow::ensure!(self.index.contains_key(id), "文档不存在");
         let text = std::fs::read_to_string(self.path(id))?;
         let ext = if self.is_markdown(id) { "md" } else { "xml" };
         crate::versions::snapshot(&self.history_base(), id, ext, &text, crate::time::now_ms(), self.settings().history_limit(), true)
