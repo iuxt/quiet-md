@@ -12,7 +12,7 @@ use crate::time::now;
 #[path = "file_history.rs"] mod file_history;
 pub use file_history::{FileState, FileDelta, FileChanges};
 #[path = "layout.rs"] mod layout;
-pub use layout::{relative, resolve};
+pub use layout::resolve;
 pub(crate) use layout::resolve_path;
 use layout::{parent_rel, join_rel};
 use crate::manifest::{FILE, Manifest, NOTES};
@@ -60,25 +60,13 @@ pub struct Meta {
     /// 隐藏引用列表 (the "…" menu's 显示引用列表 switch off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refs_hidden: bool,
-    /// A Markdown file, edited as Markdown.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub markdown: bool,
-    /// 本机文件: a Markdown file opened where it is, outside the library.
-    /// The library never moves, trashes or deletes it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
     /// A library document's display title; separate from a UUID file name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Where it is in the library, `/`-separated (empty for a 本机文件). In
+    /// Where it is in the library, `/`-separated. In
     /// the 回收站: where it was.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rel: String,
-}
-
-impl Meta {
-    /// 本机文件: outside the library's tree.
-    pub fn local(&self) -> bool { self.path.is_some() }
 }
 
 fn catalogue_closed_default() -> bool { true }
@@ -90,7 +78,7 @@ impl Default for Meta {
             width: PageWidth::default(), catalogue_closed: true,
             parent: None, order: 0, starred: 0, reading: false,
             info: InfoRow::default(), refs_hidden: false,
-            markdown: false, path: None, name: None, rel: String::new(),
+            name: None, rel: String::new(),
         }
     }
 }
@@ -234,9 +222,6 @@ pub struct Store {
     file_changes: Vec<std::sync::Weak<std::sync::Mutex<Vec<FileDelta>>>>,
     loaded: std::cell::RefCell<HashMap<String, Arc<String>>>,
     loaded_titles: std::cell::RefCell<HashMap<String, String>>,
-    /// Library images and attachments copied beside each 本机文件 this
-    /// session, so autosaves reuse the copy instead of making another.
-    copied: std::cell::RefCell<HashMap<String, HashMap<PathBuf, String>>>,
     /// What `list` parsed from each file, kept while its mtime and size stay
     /// the same: re-reading every document on each window activation stalled
     /// the main thread for seconds on big or iCloud-evicted libraries.
@@ -329,9 +314,6 @@ struct Local {
     /// Document id → last opened.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     opened: BTreeMap<String, u64>,
-    /// 本机文件: their paths are this computer's.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    files: BTreeMap<String, Meta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quick_note_size: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -474,9 +456,6 @@ fn local_file_for(root: &Path) -> PathBuf {
     base.join("libraries").join(format!("{}.json", library_key(root)))
 }
 
-/// The id, name and parent of every library entry, from where it is.
-fn ext_of(m: &Meta) -> &'static str { if m.markdown { "md" } else { "xml" } }
-
 impl Store {
     /// `QUIET_MD_HOME`, else the folder picked at first launch (`library.json`
     /// outside the library, since everything else lives inside it), else a
@@ -600,7 +579,7 @@ impl Store {
 
     pub fn open_at(root: PathBuf) -> Result<Self> {
         let lock = Self::prepare_layout_locked(&root)?;
-        let mut store = Store { file_changes: vec![], root, index: HashMap::new(), trash: HashMap::new(), manifest: Default::default(), manifest_cache: Default::default(), warnings: vec![], loaded: Default::default(), loaded_titles: Default::default(), copied: Default::default(), parsed: HashMap::new(), parsed_disk: Default::default(), batch: Default::default() };
+        let mut store = Store { file_changes: vec![], root, index: HashMap::new(), trash: HashMap::new(), manifest: Default::default(), manifest_cache: Default::default(), warnings: vec![], loaded: Default::default(), loaded_titles: Default::default(), parsed: HashMap::new(), parsed_disk: Default::default(), batch: Default::default() };
         store.reload_virtual()?;
         store.load_parsed();
         drop(lock);
@@ -640,7 +619,6 @@ impl Store {
     fn local_state(&self) -> Local {
         let mut local = self.read_local();
         local.opened = self.index.iter().filter(|(_, m)| m.opened > 0).map(|(k, m)| (k.clone(), m.opened)).collect();
-        local.files = self.index.iter().filter(|(_, m)| m.local()).map(|(k, m)| (k.clone(), m.clone())).collect();
         local
     }
 
@@ -665,7 +643,6 @@ impl Store {
 
     fn path(&self, id: &str) -> PathBuf {
         match self.index.get(id) {
-            Some(Meta { path: Some(p), .. }) => PathBuf::from(p),
             Some(m) if !m.rel.is_empty() => self.abs(&m.rel),
             _ => self.internal().join("missing").join(id),
         }
@@ -674,26 +651,6 @@ impl Store {
     /// The file a document is kept in.
     pub fn file_path(&self, id: &str) -> Option<PathBuf> {
         self.index.get(id).map(|_| self.path(id))
-    }
-
-    pub fn is_markdown(&self, id: &str) -> bool { self.index.get(id).or_else(|| self.trash.get(id).map(|t| &t.meta)).is_some_and(|m| m.markdown) }
-
-    /// The folder of a 本机文件, which its images are relative to.
-    fn base(&self, id: &str) -> Option<PathBuf> {
-        self.index.get(id)?.path.as_ref().and_then(|p| std::path::Path::new(p).parent()).map(PathBuf::from)
-    }
-
-    fn markdown_base(&self, id: &str) -> Option<PathBuf> {
-        self.base(id).or_else(|| (!self.index.get(id).is_some_and(Meta::local)).then(|| self.root.join(crate::manifest::NOTES)))
-    }
-
-    /// A Markdown document's title: its file name.
-    fn markdown_title(&self, id: &str) -> String {
-        let Some(m) = self.index.get(id).or_else(|| self.trash.get(id).map(|t| &t.meta)) else { return String::new() };
-        match &m.path {
-            Some(p) => std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-            None => m.name.clone().unwrap_or_default(),
-        }
     }
 
     /// The folder a document is (or was, in the 回收站) in, which its links are relative to.
@@ -710,7 +667,7 @@ impl Store {
         layout::each_inline(doc, &mut |i| {
             let Some(l) = i.doc_link().cloned() else { return };
             let Some(href) = docxml::doc_link_href(&i.xml) else { return };
-            let by_rel = by_rel.get_or_insert_with(|| self.index.iter().filter(|(_, m)| !m.local()).map(|(k, m)| (m.rel.as_str(), k.as_str()))
+            let by_rel = by_rel.get_or_insert_with(|| self.index.iter().map(|(k, m)| (m.rel.as_str(), k.as_str()))
                 .chain(self.trash.iter().map(|(k, t)| (t.meta.rel.as_str(), k.as_str()))).collect());
             if let Some(id) = layout::resolve(dir, &href).and_then(|rel| by_rel.get(rel.as_str()).copied()) {
                 *i = docxml::to_inline(crate::model::InlineKind::DocLink(crate::model::InlineDocLink { id: id.to_string(), title: l.title }));
@@ -724,62 +681,23 @@ impl Store {
         layout::each_inline(doc, &mut |i| {
             let Some(l) = i.doc_link().cloned() else { return };
             if docxml::doc_link_href(&i.xml).is_some() { return; }
-            let target = self.index.get(&l.id).or_else(|| self.trash.get(&l.id).map(|t| &t.meta)).filter(|m| !m.local() && !m.rel.is_empty());
+            let target = self.index.get(&l.id).or_else(|| self.trash.get(&l.id).map(|t| &t.meta)).filter(|m| !m.rel.is_empty());
             if let Some(m) = target { i.xml = docxml::doc_link_href_xml(&layout::relative(dir, &m.rel), &l.title); }
         });
     }
 
     /// `text` (a file's contents) as a document.
     fn parse_doc(&self, id: &str, text: &str) -> Result<Document> {
-        if !self.is_markdown(id) {
-            let mut doc = docxml::parse(text)?;
-            if text.contains("href=") { self.links_to_ids(&self.doc_dir(id), &mut doc); }
-            return Ok(doc);
-        }
-        anyhow::ensure!(!crate::markdown::is_obsidian_drawing(text) && !self.index.get(id).and_then(|meta| meta.path.as_deref())
-            .is_some_and(|path| crate::markdown::is_excalidraw_path(Path::new(path))), "请在文档中嵌入 Excalidraw 画板");
-        let base = self.markdown_base(id);
-        let mut doc = crate::markdown::parse_file(text, &self.markdown_title(id), base.as_deref());
-        if !self.index.get(id).is_some_and(Meta::local) {
-            let mut paths = HashMap::new();
-            for src in doc.asset_sources() {
-                if let Ok(rel) = Path::new(&src).strip_prefix(&self.root)
-                    && let Some(rel) = layout::resolve("", &rel.to_string_lossy()) {
-                    paths.insert(src, self.root.join(rel).to_string_lossy().into_owned());
-                }
-            }
-            git_store::rewrite_asset_sources(&mut doc.blocks, &paths, &paths);
-        }
-        // Images a Markdown file carries inline (#133) become assets, so the
-        // page shows them and an export writes them like any other picture.
-        crate::data_images::absorb(&mut doc.blocks, &self.root, id);
+        let mut doc = docxml::parse(text)?;
+        if text.contains("href=") { self.links_to_ids(&self.doc_dir(id), &mut doc); }
         Ok(doc)
     }
 
-    /// `doc` as `id`'s file contents; a Markdown file keeps the front matter it has on disk.
-    fn serialize_doc(&self, id: &str, doc: &Document, disk: Option<&str>) -> String { self.serialize_with_copies(id, doc, disk).0 }
-
-    /// `serialize_doc`, and the library files a 本机文件 needs copied beside
-    /// it: (source, path relative to its folder).
-    fn serialize_with_copies(&self, id: &str, doc: &Document, disk: Option<&str>) -> (String, Vec<(PathBuf, String)>) {
-        if !self.is_markdown(id) {
-            if !doc.doc_links().is_empty() {
-                let mut doc = doc.clone();
-                self.links_to_paths(&self.doc_dir(id), &mut doc);
-                return (docxml::serialize(&doc), vec![]);
-            }
-            return (docxml::serialize(doc), vec![]);
-        }
-        let front = disk.map(|d| crate::markdown::front_matter(d.trim_start_matches('\u{feff}')).0).unwrap_or_default();
-        let base = self.markdown_base(id);
-        let virtual_note = !self.index.get(id).is_some_and(Meta::local);
-        let name = self.base(id).is_some().then(|| self.markdown_title(id));
-        let copied = self.copied.borrow();
-        let out = crate::markdown::write_file_with(doc, front, &crate::markdown::Options {
-            library_root: Some(&self.root), base: base.as_deref(), relative_from: virtual_note.then_some(crate::manifest::NOTES), name: name.as_deref(), copied: copied.get(id), original: disk, ..Default::default()
-        });
-        let bom = if disk.is_some_and(|d| d.starts_with('\u{feff}')) { "\u{feff}" } else { "" };
-        (format!("{bom}{}", out.text), out.files)
+    fn serialize_doc(&self, id: &str, doc: &Document) -> String {
+        if doc.doc_links().is_empty() { return docxml::serialize(doc); }
+        let mut doc = doc.clone();
+        self.links_to_paths(&self.doc_dir(id), &mut doc);
+        docxml::serialize(&doc)
     }
 
     /// Take the library's write lock and adopt what other copies wrote since
@@ -860,24 +778,6 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(rel),
             Err(e) => Err(e.into()),
         }
-    }
-
-    /// Update a library title or rename a local Markdown file beside itself.
-    fn follow_title(&mut self, id: &str, title: &str) -> Result<()> {
-        let Some(m) = self.index.get_mut(id) else { return Ok(()) };
-        if let Some(old) = m.path.clone().map(PathBuf::from) {
-            let name = title.replace(['/', '\\', ':'], "_");
-            let name = name.trim().trim_start_matches('.');
-            if name.is_empty() { return Ok(()); }
-            let ext = old.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "md".into());
-            let new = old.with_file_name(format!("{name}.{ext}"));
-            if new == old || new.try_exists()? { return Ok(()); }
-            std::fs::rename(&old, &new)?;
-            self.index.get_mut(id).unwrap().path = Some(new.to_string_lossy().into_owned());
-            return Ok(());
-        }
-        m.name = Some(title.to_string());
-        Ok(())
     }
 
     /// List the manifest and adopt new bodies placed in Notes/.
@@ -988,7 +888,7 @@ impl Store {
     pub fn resume_for_edit(&self, id: &str, baseline: Option<&Arc<String>>, title: &str) -> Result<(Option<Document>, String)> {
         let xml = self.read_doc_text(id)?;
         if let Some(baseline) = baseline.filter(|text| text.as_str() == xml) {
-            let title = self.index.get(id).filter(|m| !m.local()).and_then(|m| m.name.as_deref()).unwrap_or(title);
+            let title = self.index.get(id).and_then(|m| m.name.as_deref()).unwrap_or(title);
             self.set_edit_baseline(id, baseline.clone(), title);
             return Ok((None, title.to_string()));
         }
@@ -1028,7 +928,7 @@ impl Store {
     }
 
     fn write_doc(&mut self, id: &str, doc: &Document, restoring: bool) -> Result<(Meta, Option<Document>)> {
-        if let Some(meta) = self.index.get(id).filter(|m| !m.local())
+        if let Some(meta) = self.index.get(id)
             && let Some(expected) = self.loaded_titles.borrow().get(id) {
             let current = meta.name.as_deref().unwrap_or_default();
             anyhow::ensure!(current == expected || current == doc.title.text.trim(), "文档标题已被另一个实例修改，请重新载入磁盘版本");
@@ -1037,39 +937,21 @@ impl Store {
         let disk = if restoring { Some(disk?) } else { disk.ok() };
         let owned = self.with_owned_assets(id, doc)?;
         let doc = owned.as_ref();
-        let (xml, copies) = self.serialize_with_copies(id, doc, disk.as_deref());
+        let xml = self.serialize_doc(id, doc);
         if let Some(previous) = self.loaded.borrow().get(id) {
             let disk = disk.as_deref().ok_or_else(|| anyhow::anyhow!("无法读取文档"))?;
-            let message = if self.index.get(id).is_some_and(Meta::local) { "文件已在别处被修改，未覆盖磁盘内容。请另存副本或重新打开文件" } else { "文档已被另一个实例修改，未覆盖磁盘内容。请另存副本或重新载入磁盘版本" };
-            anyhow::ensure!(disk == previous.as_str() || disk == xml, "{message}");
+            anyhow::ensure!(disk == previous.as_str() || disk == xml, "文档已被另一个实例修改，未覆盖磁盘内容。请另存副本或重新载入磁盘版本");
         }
-        // A Markdown file whose content did not change is left alone: its
-        // formatting is the user's.
-        let same = disk.as_deref().is_some_and(|d| d == xml || self.is_markdown(id) && self.parse_doc(id, d).is_ok_and(|was| self.serialize_doc(id, &was, Some(d)) == xml));
+        let same = disk.as_deref() == Some(xml.as_str());
         let mut restore_backup = None;
         if !same {
-            // Images and attachments first, so the file never links to a missing one.
-            if let Some(base) = self.base(id) {
-                for (src, rel) in &copies {
-                    let to = base.join(rel);
-                    if !to.exists() {
-                        if let Some(dir) = to.parent() { std::fs::create_dir_all(dir)?; }
-                        std::fs::copy(src, &to)?;
-                    }
-                    self.copied.borrow_mut().entry(id.to_string()).or_default().insert(src.clone(), rel.clone());
-                }
-            }
             if restoring && let Some(previous) = disk.as_deref() {
-                let ext = if self.is_markdown(id) { "md" } else { "xml" };
-                restore_backup = crate::versions::write_snapshot(&self.history_base(), id, ext, previous, crate::time::now_ms(), true)?;
+                restore_backup = crate::versions::write_snapshot(&self.history_base(), id, previous, crate::time::now_ms(), true)?;
             }
             self.write_file(&self.path(id), xml.as_bytes())?;
-            if !restoring && let Some(previous) = disk.as_deref()
-                && !self.index.get(id).is_some_and(Meta::local)
-            {
-                let ext = if self.is_markdown(id) { "md" } else { "xml" };
+            if !restoring && let Some(previous) = disk.as_deref() {
                 let limit = self.settings().history_limit();
-                if let Err(e) = crate::versions::snapshot(&self.history_base(), id, ext, previous, crate::time::now_ms(), limit, false) {
+                if let Err(e) = crate::versions::snapshot(&self.history_base(), id, previous, crate::time::now_ms(), limit, false) {
                     self.warnings.push(format!("保存版本历史失败：{e}"));
                 }
             }
@@ -1077,15 +959,12 @@ impl Store {
         self.loaded.borrow_mut().insert(id.to_string(), if same { disk.unwrap_or(xml) } else { xml }.into());
         let title = doc.title.text.trim().to_string();
         let owned = match owned { std::borrow::Cow::Owned(doc) => Some(doc), std::borrow::Cow::Borrowed(_) => None };
-        if same && title == self.markdown_title(id) {
+        if same && self.index.get(id).and_then(|m| m.name.as_deref()) == Some(title.as_str()) {
             return Ok((self.index.get(id).cloned().context("文档不存在")?, owned));
         }
-        let changed = if self.is_markdown(id) { title != self.markdown_title(id) } else { true };
-        if changed && !(self.is_markdown(id) && title.is_empty()) && let Err(e) = self.follow_title(id, &title) {
-            self.warnings.push(format!("未能按标题重命名文件：{e}"));
-        }
+        let m = self.index.get_mut(id).context("文档不存在")?;
+        m.name = Some(title);
         let t = now();
-        let m = self.index.get_mut(id).ok_or_else(|| anyhow::anyhow!("文档不存在"))?;
         m.modified = t;
         let m = m.clone();
         self.save_index()?;
@@ -1116,85 +995,10 @@ impl Store {
         Ok(id)
     }
 
-    /// A new Markdown document in the library (导入, 创建副本): `front`
-    /// matter, then `doc`; a UUID file name and a separate display title.
-    pub fn create_markdown(&mut self, doc: &Document, front: &str) -> Result<String> { self.create_markdown_in(doc, front, None) }
-
-    /// `create_markdown` under `parent`, like `create_from_in`.
-    pub fn create_markdown_in(&mut self, doc: &Document, front: &str, parent: Option<&str>) -> Result<String> {
-        let id = uuid::Uuid::new_v4().to_string();
-        self.create_markdown_with_id(&id, doc, front, parent, None)?;
-        Ok(id)
-    }
-
-    /// Create a Markdown note whose import has prepared assets for this UUID.
-    pub fn create_markdown_with_id(&mut self, id: &str, doc: &Document, front: &str, parent: Option<&str>, source_dir: Option<&Path>) -> Result<()> {
-        let _lock = self.begin_write()?;
-        self.validate_parent(None, parent)?;
-        let t = now();
-        anyhow::ensure!(!self.index.contains_key(id) && !self.trash.contains_key(id), "文档 UUID 已存在");
-        let rel = self.uuid_rel(NOTES, id, "md")?;
-        let order = self.new_child_order(parent)?;
-        self.index.insert(id.to_string(), Meta { created: t, modified: t, rel, order, name: Some(doc.title.text.clone()), parent: parent.map(str::to_string), markdown: true, ..Default::default() });
-        let result = (|| {
-            let doc = assets::normalize_assets_at(&self.root, id, doc, true, false, source_dir)?;
-            let text = format!("{front}{}", self.serialize_doc(id, &doc, None));
-            let text = if crate::markdown::front_matter(front).1.trim().is_empty() { text }
-                else { self.normalize_adopted_body(id, &text, true)?.unwrap_or(text) };
-            self.write_file(&self.path(id), text.as_bytes()).and_then(|_| self.save_index())
-        })();
-        if let Err(e) = result { self.index.remove(id); return Err(e); }
-        self.record_file_change(id, None);
-        Ok(())
-    }
-
     fn new_child_order(&self, parent: Option<&str>) -> Result<u64> {
         if parent.is_none() { return Ok(0); }
         self.index.values().filter(|m| m.parent.as_deref() == parent)
             .map(|m| m.order).max().unwrap_or(0).checked_add(1).context("同级文档的排序已达上限")
-    }
-
-    /// A Markdown document's front matter, as on disk.
-    pub fn front_matter_of(&self, id: &str) -> String {
-        if !self.is_markdown(id) { return String::new(); }
-        let text = std::fs::read_to_string(self.path(id)).unwrap_or_default();
-        crate::markdown::front_matter(text.trim_start_matches('\u{feff}')).0.to_string()
-    }
-
-    /// Where a 本机文件 is.
-    pub fn local_path(&self, id: &str) -> Option<PathBuf> { self.index.get(id)?.path.as_ref().map(PathBuf::from) }
-
-    /// 打开 a Markdown file where it is (本机文件): its document id, the one
-    /// it already has when it was opened before. A file inside the library
-    /// is the library's document.
-    pub fn open_local(&mut self, path: &std::path::Path) -> Result<String> {
-        anyhow::ensure!(!crate::markdown::is_drawing_file(path), "请在文档中嵌入 Excalidraw 画板");
-        let path = path.canonicalize()?;
-        // Windows canonical paths are `\\?\C:\…`: keep the ordinary form, which
-        // the Explorer and the title show.
-        let path = match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")).filter(|p| !p.starts_with("UNC\\")) { Some(p) => PathBuf::from(p), None => path };
-        anyhow::ensure!(path.is_file(), "文件不存在");
-        anyhow::ensure!(!crate::markdown::is_drawing_file(&path), "请在文档中嵌入 Excalidraw 画板");
-        let _lock = self.begin_write()?;
-        if let Some(rel) = self.root.canonicalize().ok().and_then(|r| path.strip_prefix(r).ok().map(|p| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")))
-            && let Some((id, _)) = self.index.iter().find(|(_, m)| !m.local() && m.rel == rel) {
-            let id = id.clone();
-            self.index.get_mut(&id).unwrap().opened = now();
-            self.save_local(&self.local_state())?;
-            return Ok(id);
-        }
-        let key = path.to_string_lossy().into_owned();
-        let t = now();
-        if let Some((id, m)) = self.index.iter_mut().find(|(_, m)| m.path.as_deref() == Some(key.as_str())) {
-            m.opened = t;
-            let id = id.clone();
-            self.save_index()?;
-            return Ok(id);
-        }
-        let id = uuid::Uuid::new_v4().to_string();
-        self.index.insert(id.clone(), Meta { created: t, modified: t, opened: t, markdown: true, path: Some(key), ..Default::default() });
-        if let Err(e) = self.save_index() { self.index.remove(&id); return Err(e); }
-        Ok(id)
     }
 
     /// Size of the document on disk, plus the local images and files it references.
@@ -1212,24 +1016,16 @@ impl Store {
     /// Move a document and its descendants to the 回收站 under one deletion.
     pub fn delete(&mut self, id: &str) -> Result<Vec<String>> {
         let _lock = self.begin_write()?;
-        // 本机文件: only taken off the list; the file is the user's.
-        if self.index.get(id).is_some_and(Meta::local) {
-            self.index.remove(id);
-            self.forget_loaded(id);
-            self.save_index()?;
-            return Ok(vec![id.to_string()]);
-        }
         if self.trash.contains_key(id) { return Ok(vec![]); }
         anyhow::ensure!(self.index.contains_key(id), "文档不存在");
-        let ids = subtree(id, self.index.iter().filter(|(_, m)| !m.local()).map(|(id, m)| (id, m.parent.as_ref())));
+        let ids = subtree(id, self.index.iter().map(|(id, m)| (id, m.parent.as_ref())));
         let items: Vec<_> = ids.iter().map(|key| (key.clone(), (key != id).then(|| id.to_string()))).collect();
         self.trash_virtual(&items)?;
         Ok(ids)
     }
 
     fn trash_path(&self, id: &str) -> PathBuf {
-        let meta = self.trash.get(id).map(|t| &t.meta).or_else(|| self.index.get(id));
-        self.abs(&format!("{NOTES}/{id}.{}", if meta.is_some_and(|m| m.markdown) { "md" } else { "xml" }))
+        self.abs(&format!("{NOTES}/{id}.xml"))
     }
 
     /// The 回收站, newest first: one row per root deletion.
@@ -1261,7 +1057,7 @@ impl Store {
                 None => t.root.as_ref().is_none_or(|r| !self.trash.contains_key(r)),
             })
             .map(|(id, t)| {
-                let doc = if t.meta.markdown { Document::default() } else { std::fs::read_to_string(self.trash_path(id)).ok().and_then(|x| docxml::parse(&x).ok()).unwrap_or_default() };
+                let doc = std::fs::read_to_string(self.trash_path(id)).ok().and_then(|x| docxml::parse(&x).ok()).unwrap_or_default();
                 TrashEntry {
                     id: id.clone(),
                     meta: t.meta.clone(),
@@ -1323,12 +1119,19 @@ impl Store {
         let doc = docxml::parse(&xml)?;
         let id = uuid::Uuid::new_v4().to_string();
         let base = path.parent().map(|p| if p.ends_with(NOTES) { p.parent().unwrap_or(p) } else { p });
+        self.import_document(&id, &doc, base, parent)?;
+        Ok(id)
+    }
+
+    /// Import a parsed document with a fresh UUID, resolving assets from its source directory.
+    pub fn import_document(&mut self, id: &str, doc: &Document, source_dir: Option<&Path>, parent: Option<&str>) -> Result<()> {
         let _lock = self.begin_write()?;
         self.validate_parent(None, parent)?;
-        let doc = assets::normalize_assets_at(&self.root, &id, &doc, false, false, base)?;
-        self.save_in(&id, &doc, parent)?;
-        self.record_file_change(&id, None);
-        Ok(id)
+        anyhow::ensure!(!self.index.contains_key(id) && !self.trash.contains_key(id), "文档 UUID 已存在");
+        let doc = assets::normalize_assets_at(&self.root, id, doc, false, source_dir)?;
+        self.save_in(id, &doc, parent)?;
+        self.record_file_change(id, None);
+        Ok(())
     }
 
     pub fn set_width(&mut self, id: &str, width: PageWidth) -> Result<()> {
@@ -1343,9 +1146,9 @@ impl Store {
         let _lock = self.begin_write()?;
         if let Some(m) = self.index.get_mut(id) {
             // Where it is follows from the file, not from here.
-            let (rel, parent, markdown, name, path) = (m.rel.clone(), m.parent.clone(), m.markdown, m.name.clone(), m.path.clone());
+            let (rel, parent, name) = (m.rel.clone(), m.parent.clone(), m.name.clone());
             f(m);
-            (m.rel, m.parent, m.markdown, m.name, m.path) = (rel, parent, markdown, name, path);
+            (m.rel, m.parent, m.name) = (rel, parent, name);
         }
         self.save_index()
     }
@@ -1392,7 +1195,7 @@ impl Store {
             None => (std::fs::read_to_string(if self.trash.contains_key(id) { self.trash_path(id) } else { self.path(id) })?, u64::MAX),
         };
         let (old, new) = if a_ms < b_ms { (a.as_str(), b.as_str()) } else { (b.as_str(), a.as_str()) };
-        Ok(crate::diff::diff(old, new, self.is_markdown(id)))
+        Ok(crate::diff::diff(old, new))
     }
 
     /// 命名版本: set or clear a snapshot's name.
@@ -1422,8 +1225,7 @@ impl Store {
         anyhow::ensure!(!self.trash.contains_key(id), "回收站文档恢复后才能编辑");
         anyhow::ensure!(self.index.contains_key(id), "文档不存在");
         let text = std::fs::read_to_string(self.path(id))?;
-        let ext = if self.is_markdown(id) { "md" } else { "xml" };
-        crate::versions::snapshot(&self.history_base(), id, ext, &text, crate::time::now_ms(), self.settings().history_limit(), true)
+        crate::versions::snapshot(&self.history_base(), id, &text, crate::time::now_ms(), self.settings().history_limit(), true)
     }
 
     pub fn settings(&self) -> Settings {
@@ -1465,26 +1267,18 @@ impl Store {
         self.save_settings(&s)
     }
 
-    /// Update a library title or rename a local Markdown file.
+    /// Update the display title in the manifest.
     pub fn rename(&mut self, id: &str, title: &str) -> Result<Meta> {
         let _lock = self.begin_write()?;
         let before = self.file_state(id);
-        if self.index.get(id).is_some_and(|m| m.markdown || !m.local()) {
-            // A Markdown file is left as it is: only its name changes.
-            self.follow_title(id, title)?;
-            let m = self.index.get_mut(id).unwrap();
-            m.modified = now();
-            let meta = m.clone();
-            if let Err(error) = self.save_index() {
-                if !meta.local() { let _ = self.reload_virtual(); }
-                return Err(error);
-            }
-            if !meta.local() { self.record_file_change(id, before); }
-            return Ok(meta);
+        let m = self.index.get_mut(id).context("文档不存在")?;
+        m.name = Some(title.to_string());
+        m.modified = now();
+        let meta = m.clone();
+        if let Err(error) = self.save_index() {
+            let _ = self.reload_virtual();
+            return Err(error);
         }
-        let mut doc = self.load(id)?;
-        doc.title = crate::model::RichText::plain(title);
-        let (meta, _) = self.save_in(id, &doc, None)?;
         self.record_file_change(id, before);
         Ok(meta)
     }
@@ -1718,78 +1512,44 @@ mod tests {
         let other = s.create_from(&doc("标题再次改变")).unwrap();
         assert_ne!(s.file_path(&other).unwrap().file_name(), xml_path.file_name());
         let folder = s.create_from_in(&doc("Folder"), None).unwrap();
-        let md = s.create_markdown_in(&doc("Markdown 标题"), "---\nkeep: true\n---\n", Some(&folder)).unwrap();
-        let md_path = s.file_path(&md).unwrap();
-        assert_eq!(md_path.file_name().unwrap().to_str(), Some(format!("{md}.md").as_str()));
-        s.rename(&md, "另一个显示标题").unwrap();
-        assert_eq!(s.file_path(&md).unwrap(), md_path);
+        let child = s.create_from_in(&doc("子文档"), Some(&folder)).unwrap();
+        let child_path = s.file_path(&child).unwrap();
+        assert_eq!(child_path.file_name().unwrap().to_str(), Some(format!("{child}.xml").as_str()));
+        s.rename(&child, "另一个显示标题").unwrap();
+        assert_eq!(s.file_path(&child).unwrap(), child_path);
         let manifest = Manifest::parse(&std::fs::read(lib.0.join(FILE)).unwrap()).unwrap();
-        let note = manifest.notes.iter().find(|n| n.id == md).unwrap();
+        let note = manifest.notes.iter().find(|n| n.id == child).unwrap();
         assert_eq!(note.title, "另一个显示标题");
         assert_eq!(note.parent.as_deref(), Some(folder.as_str()));
         assert!(!lib.0.join(".git").exists());
         drop(s);
         let mut s = lib.open();
         assert_eq!(s.load(&xml).unwrap().title.text, "标题再次改变");
-        assert_eq!(s.load(&md).unwrap().title.text, "另一个显示标题");
-        assert!(std::fs::read_to_string(&md_path).unwrap().starts_with("---\nkeep: true\n---\n"));
+        assert_eq!(s.load(&child).unwrap().title.text, "另一个显示标题");
         s.rename(&folder, "Moved folder").unwrap();
-        assert_eq!(s.list().iter().find(|e| e.id == md).unwrap().title, "另一个显示标题");
-        s.set_parent(&md, None).unwrap();
-        assert_eq!(s.file_path(&md).unwrap().file_name(), md_path.file_name());
-        s.delete(&md).unwrap(); s.restore(&md).unwrap();
-        assert_eq!(s.file_path(&md).unwrap().file_name(), md_path.file_name());
-        assert_eq!(s.load(&md).unwrap().title.text, "另一个显示标题");
+        assert_eq!(s.list().iter().find(|e| e.id == child).unwrap().title, "另一个显示标题");
+        s.set_parent(&child, None).unwrap();
+        assert_eq!(s.file_path(&child).unwrap().file_name(), child_path.file_name());
+        s.delete(&child).unwrap(); s.restore(&child).unwrap();
+        assert_eq!(s.file_path(&child).unwrap().file_name(), child_path.file_name());
+        assert_eq!(s.load(&child).unwrap().title.text, "另一个显示标题");
         assert!(!s.git_enabled());
     }
 
-    #[test]
-    fn markdown_documents_stay_markdown() {
-        let lib = Lib::new("markdown");
-        let mut s = lib.open();
-        let mut d = crate::markdown::parse_file("Hello *there*\n", "Note", None);
-        let id = s.create_markdown(&d, "---\na: 1\n---\n").unwrap();
-        let file = lib.0.join(format!("Notes/{id}.md"));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "---\na: 1\n---\nHello *there*\n");
-        let e = s.list().into_iter().find(|e| e.id == id).unwrap();
-        assert!(e.meta.markdown);
-        assert_eq!(e.title, "Note");
-        // Saving rewrites the body only; the front matter stays.
-        let mut loaded = s.load_for_edit(&id, false).unwrap();
-        loaded.blocks.push(crate::model::Block::text("more"));
-        s.save(&id, &loaded).unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "---\na: 1\n---\nHello *there*\n\nmore\n");
-        // A title change updates metadata, keeping the UUID file and body.
-        d = s.load(&id).unwrap();
-        d.title = crate::model::RichText::plain("Renamed");
-        s.save(&id, &d).unwrap();
-        assert_eq!(s.load(&id).unwrap().title.text, "Renamed");
-        assert_eq!(s.file_path(&id).unwrap(), file);
-        assert!(!std::fs::read_to_string(&file).unwrap().contains("Renamed"));
-        // Through the 回收站 and back as Markdown.
-        s.delete(&id).unwrap();
-        assert!(file.is_file());
-        assert_eq!(s.list_trash()[0].title, "Renamed");
-        s.restore(&id).unwrap();
-        assert!(file.is_file());
-        assert_eq!(s.load(&id).unwrap().title.text, "Renamed");
-    }
-
-    /// Into a folder outside a batch (a 本机文件 dragged onto a sidebar folder):
-    /// placing it takes the write lock again, which must not wait on itself.
+    /// Creating a child takes the write lock and updates the manifest.
     #[test]
     fn creating_into_a_folder_outside_a_batch() {
         let lib = Lib::new("create-into");
         let mut s = lib.open();
         let folder = s.create_from_in(&doc("Notes"), None).unwrap();
         let (_, doc) = s.create().unwrap();
-        let md = s.create_markdown_in(&doc, "", Some(&folder)).unwrap();
+        let first = s.create_from_in(&doc, Some(&folder)).unwrap();
         let xml = s.create_from_in(&doc, Some(&folder)).unwrap();
-        for id in [md, xml] { assert_eq!(s.list().into_iter().find(|e| e.id == id).unwrap().meta.parent.as_deref(), Some(folder.as_str())); }
+        for id in [first, xml] { assert_eq!(s.list().into_iter().find(|e| e.id == id).unwrap().meta.parent.as_deref(), Some(folder.as_str())); }
     }
 
     #[test]
-    fn a_hand_written_markdown_file_joins_the_library() {
+    fn markdown_placed_in_notes_is_left_out_of_the_library() {
         let lib = Lib::new("hand-written");
         let mut s = lib.open();
         let (id, doc) = s.create().unwrap();
@@ -1797,107 +1557,10 @@ mod tests {
         s.save(&id, &doc).unwrap();
         assert_eq!(before, Store::shape_at(&lib.0), "saving is not a change of shape");
         std::fs::write(lib.0.join("Notes/model.md"), "# Written by a model\n").unwrap();
-        assert_ne!(before, Store::shape_at(&lib.0), "a new file is");
-        let e = s.list().into_iter().find(|e| e.title == "model").unwrap();
-        assert!(e.meta.markdown);
-        assert!(e.body.contains("Written by a model"), "{:?}", e.body);
-        assert_eq!(e.meta.rel, format!("Notes/{}.md", e.id));
-    }
-
-    #[test]
-    fn local_files_are_edited_in_place_and_never_trashed() {
-        let lib = Lib::new("local");
-        let dir = lib.0.join("outside");
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("todo.md");
-        std::fs::write(&file, "* star bullet\n\n![x](pics/x.png)\n").unwrap();
-        let mut s = lib.open();
-        let id = s.open_local(&file).unwrap();
-        assert_eq!(s.open_local(&file).unwrap(), id);
-        let e = s.list().into_iter().find(|e| e.id == id).unwrap();
-        assert!(e.meta.local());
-        assert_eq!(e.title, "todo");
-        let mut d = s.load_for_edit(&id, false).unwrap();
-        // Saving untouched content leaves the user's formatting alone.
-        s.save(&id, &d).unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "* star bullet\n\n![x](pics/x.png)\n");
-        d.blocks.push(crate::model::Block::text("added"));
-        s.save(&id, &d).unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "* star bullet\n\n![x](pics/x.png)\n\nadded\n");
-        // Changed elsewhere: not overwritten.
-        std::fs::write(&file, "edited elsewhere\n").unwrap();
-        d.blocks.push(crate::model::Block::text("again"));
-        assert!(s.save(&id, &d).is_err());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited elsewhere\n");
-        // Renaming renames the file beside it.
-        s.rename(&id, "done").unwrap();
-        let renamed = dir.canonicalize().unwrap().join("done.md");
-        assert!(renamed.is_file() && !file.exists());
-        // Removing it from the list keeps the file.
-        s.delete(&id).unwrap();
-        assert!(renamed.is_file());
-        assert!(s.list().iter().all(|e| e.id != id));
-        assert!(s.list_trash().is_empty());
-    }
-
-    /// Images from the library used in a 本机文件 are copied beside it:
-    /// pasted ones named after the file, picked ones keeping their name;
-    /// autosaves reuse the copies.
-    #[test]
-    fn local_files_get_their_images_beside_them() {
-        let lib = Lib::new("local-images");
-        let dir = lib.0.join("outside");
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("Plan.md");
-        std::fs::write(&file, "text\n").unwrap();
-        let mut s = lib.open();
-        std::fs::create_dir_all(lib.0.join(IMAGE)).unwrap();
-        let pasted = lib.0.join("Images/3e5c9916-7c1f-4f7d-af25-74dd4a8a241e.png");
-        let picked = lib.0.join("Images/1a2b3c4d-截图说明.png");
-        std::fs::write(&pasted, b"p").unwrap();
-        std::fs::write(&picked, b"q").unwrap();
-        // Something already there keeps its name.
-        std::fs::create_dir_all(dir.join("Plan.assets")).unwrap();
-        std::fs::write(dir.join("Plan.assets/Plan-1.png"), b"old").unwrap();
-        let id = s.open_local(&file).unwrap();
-        let mut d = s.load_for_edit(&id, false).unwrap();
-        let image = |src: &std::path::Path| crate::model::Block::new(crate::model::BlockKind::Image { src_kind: "src".into(), src: src.to_string_lossy().into(), width: None, height: None, caption: None, crop: None }, Default::default());
-        d.blocks.push(image(&pasted));
-        d.blocks.push(image(&picked));
-        s.save(&id, &d).unwrap();
-        let text = std::fs::read_to_string(dir.canonicalize().unwrap().join("Plan.md")).unwrap();
-        assert_eq!(text, "text\n\n![](Plan.assets/Plan-2.png)\n\n![](Plan.assets/截图说明.png)\n");
-        assert_eq!(std::fs::read(dir.join("Plan.assets/Plan-2.png")).unwrap(), b"p");
-        assert_eq!(std::fs::read(dir.join("Plan.assets/Plan-1.png")).unwrap(), b"old");
-        // The next autosave (the editor still points at the library copy) makes no new copy.
-        d.blocks.push(crate::model::Block::text("more"));
-        s.save(&id, &d).unwrap();
-        assert_eq!(std::fs::read_dir(dir.join("Plan.assets")).unwrap().count(), 3);
-        assert!(std::fs::read_to_string(dir.join("Plan.md")).unwrap().contains("Plan.assets/Plan-2.png"));
-        // Reopened, the links point at the copies.
-        let again = s.load(&id).unwrap();
-        assert!(again.blocks.iter().any(|b| matches!(&b.kind, crate::model::BlockKind::Image { src, .. } if src.ends_with("Plan.assets/截图说明.png"))));
-    }
-
-    #[test]
-    /// Undoing a move checks what it moves, not unrelated stale entries.
-    fn markdown_moves_undo() {
-        let lib = Lib::new("md-undo");
-        let mut s = lib.open();
-        let folder = s.create_from_in(&doc("f"), None).unwrap();
-        let id = s.create_markdown(&crate::markdown::parse_file("x\n", "Note", None), "").unwrap();
-        // A page whose parent is gone (in memory only: on disk, where a file
-        // is decides its folder).
-        let stale = s.create_from(&doc("old")).unwrap();
-        s.list();
-        s.index.get_mut(&stale).unwrap().parent = Some(uuid::Uuid::new_v4().to_string());
-        let journal = s.track_file_changes();
-        s.move_in_tree(&id, Some(&folder), None).unwrap();
-        let changes = journal.take();
-        s.apply_file_history(&changes, false).unwrap();
-        assert!(s.index[&id].parent.is_none());
-        s.apply_file_history(&changes, true).unwrap();
-        assert_eq!(s.index[&id].parent.as_deref(), Some(folder.as_str()));
+        assert_eq!(before, Store::shape_at(&lib.0), "Markdown is outside the library");
+        assert_eq!(s.list().iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [id.as_str()]);
+        assert_eq!(std::fs::read_to_string(lib.0.join("Notes/model.md")).unwrap(), "# Written by a model\n");
+        assert_eq!(Manifest::parse(&std::fs::read(lib.0.join(FILE)).unwrap()).unwrap().notes.len(), 1);
     }
 
     #[test]
@@ -2255,17 +1918,17 @@ mod tests {
             let f = s.create_from_in(&doc("导入"), None).unwrap();
             let g = s.create_from_in(&doc("子"), Some(&f)).unwrap();
             let mut ids = vec![];
-            for i in 0..5 { ids.push(s.create_markdown_in(&doc(&format!("笔记 {i}")), "", Some(&f)).unwrap()); }
+            for i in 0..5 { ids.push(s.create_from_in(&doc(&format!("笔记 {i}")), Some(&f)).unwrap()); }
             ids.push(s.create_from_in(&doc("深处"), Some(&g)).unwrap());
             // A failure midway leaves the rest of the batch alone.
             assert!(s.create_from_in(&doc("无处"), Some("不存在")).is_err());
             // Nothing reached the index yet.
             assert!(!std::fs::read_to_string(&index).unwrap_or_default().contains(&ids[0]));
-            assert_eq!(s.batch(|s| s.create_markdown_in(&doc("嵌套"), "", Some(&f)).unwrap()).map(|_| ()).ok(), Some(()));
+            assert_eq!(s.batch(|s| s.create_from_in(&doc("嵌套"), Some(&f)).unwrap()).map(|_| ()).ok(), Some(()));
             (f, ids)
         }).unwrap();
         assert!(std::fs::read_to_string(&index).unwrap().contains(&ids[0]));
-        assert!(lib.0.join(format!("Notes/{}.md", ids[4])).is_file() && lib.0.join(format!("Notes/{}.xml", ids[5])).is_file());
+        assert!(lib.0.join(format!("Notes/{}.xml", ids[4])).is_file() && lib.0.join(format!("Notes/{}.xml", ids[5])).is_file());
         assert_eq!(journal.take().iter().filter(|d| d.before.is_none()).count(), 9);
         let mut again = lib.open();
         let list = again.list();
@@ -2329,8 +1992,8 @@ mod tests {
             let run = |s: &mut Store| for i in 0..120 {
                 let mut d = doc(&format!("笔记 {i}"));
                 d.blocks.push(crate::model::Block::text("正文"));
-                if batch { s.create_markdown_in(&d, "", Some(f)).unwrap(); }
-                else { let id = s.create_markdown(&d, "").unwrap(); s.set_parent(&id, Some(f)).unwrap(); }
+                if batch { s.create_from_in(&d, Some(f)).unwrap(); }
+                else { let id = s.create_from(&d).unwrap(); s.set_parent(&id, Some(f)).unwrap(); }
             };
             if batch { s.batch(run).unwrap(); } else { run(s); }
             t.elapsed()
@@ -2363,7 +2026,7 @@ mod tests {
                     let text = String::from_utf8_lossy(&read_bounded(&p, 1 << 24).unwrap()).into_owned();
                     let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
                     let d = crate::markdown::parse_file(&text, &stem, p.parent());
-                    s.create_markdown_in(&d, crate::markdown::front_matter(&text).0, Some(parent)).unwrap();
+                    s.create_from_in(&d, Some(parent)).unwrap();
                 }
             }
         }).unwrap();

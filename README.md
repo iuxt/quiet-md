@@ -45,7 +45,7 @@
 
 **⚡ Fast, the native kind of fast.** The whole interface is drawn on the GPU by Rust and [GPUI](https://www.gpui.rs/). No WebView, no Electron. In a one-million-character document, typing, deleting and scrolling all stay under 6 ms per frame at P95.
 
-**🔒 Local-first. Your files are yours.** No account, no cloud, and nothing goes over the network by default. Your library is an ordinary folder on your computer: `quiet.json` stores document hierarchy and display titles, while document bodies stay at fixed `Notes/<UUID>.xml` (or `.md`) paths. Images, attachments and drawing sources are stored in `Images/`, `Files/` and `Drawings/` at the library root. Moving, renaming or trashing an entry only changes metadata. Manage it with Git, iCloud or any sync tool you like; if you ever stop using Quiet.md, your files are still there.
+**🔒 Local-first. Your files are yours.** No account, no cloud, and nothing goes over the network by default. Your library is an ordinary folder on your computer: `quiet.json` stores document hierarchy and display titles, while document bodies stay at fixed `Notes/<UUID>.xml` paths. Images, attachments and drawing sources are stored in `Images/`, `Files/` and `Drawings/` at the library root. Moving, renaming or trashing an entry only changes metadata. Manage it with Git, iCloud or any sync tool you like; if you ever stop using Quiet.md, your files are still there.
 
 **📝 A full rich-text editor that speaks Feishu (Lark) DocxXML.** Notes are saved in the DocxXML format used by Feishu (Lark) Docs, so copy-paste, import and export keep their structure. Headings, to-dos, tables, columns, callouts, code, math, images and attachments — the blocks you reach for when writing documents are all there.
 
@@ -72,7 +72,7 @@
 
 Current downloads are **stable releases** from [iuxt/quiet-md Releases](https://github.com/iuxt/quiet-md/releases). macOS packages are ad-hoc signed and unnotarized; the Windows installer is unsigned. Download and install manually. Each package includes a SHA-256 checksum. See [the release guide](docs/RELEASES.md).
 
-On first launch, Quiet.md asks for the interface language, where to keep your library and the quick-note shortcut, and offers to copy in notes from Obsidian, Logseq, iA Writer or Typora. Existing notes are never overwritten.
+On first launch, Quiet.md asks for the interface language, where to keep your library and the quick-note shortcut. You can also choose a folder to import Markdown notes as DocxXML documents.
 
 The interface is available in English, Simplified Chinese, Japanese, Korean, Spanish, French and Arabic.
 

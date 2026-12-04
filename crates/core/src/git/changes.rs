@@ -168,11 +168,11 @@ impl LibraryRepo {
                 })
             })?;
             if preview.formatted.is_none() {
-                preview.lines = diff::git_lines(&diff::readable(&old, false), &diff::readable(&new, false), true)?;
+                preview.lines = diff::git_lines(&diff::readable(&old), &diff::readable(&new), true)?;
             }
             preview.source = Some(SourceDiff { old, new });
         } else {
-            preview.lines = diff::git_lines(&old, &new, path.ends_with(".md"))?;
+            preview.lines = diff::git_lines(&old, &new, false)?;
         }
         ensure!(current(), "已取消预览");
         Ok(preview)

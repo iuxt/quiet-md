@@ -16,10 +16,10 @@ const RADIUS: f32 = 5.;
 const ROW: f32 = 4.;
 
 /// 16px page glyph, or the page's emoji icon.
-fn page_icon(emoji: &Option<String>, markdown: bool) -> AnyElement {
+fn page_icon(emoji: &Option<String>) -> AnyElement {
     match emoji {
         Some(e) => div().text_size(px(16.)).line_height(px(18.)).child(e.clone()).into_any_element(),
-        None => icon(if markdown { "doc-md" } else { "doc" }, 16., Theme::icon()).into_any_element(),
+        None => icon("doc", 16., Theme::icon()).into_any_element(),
     }
 }
 
@@ -40,7 +40,7 @@ impl R<'_> {
                 .items_center()
                 .rounded(px(ROW))
                 .hover(|s| s.bg(Theme::fill_hover()))
-                .child(div().size(px(20.)).p(px(2.)).flex_none().flex().items_center().justify_center().child(page_icon(&ed.core.doc.icon, ed.markdown)))
+                .child(div().size(px(20.)).p(px(2.)).flex_none().flex().items_center().justify_center().child(page_icon(&ed.core.doc.icon)))
                 .child(
                     div()
                         .min_w_0()
@@ -91,7 +91,7 @@ fn sub_page_row(key: &str, p: &SubPage, cx: &mut Context<Editor>) -> Stateful<Di
         .rounded(px(ROW))
         .cursor_pointer()
         .hover(|s| s.bg(Theme::fill_hover()))
-        .child(div().w(px(20.)).h(px(22.)).mr(px(6.)).p(px(2.)).flex_none().flex().items_center().justify_center().child(page_icon(&p.icon, p.markdown)))
+        .child(div().w(px(20.)).h(px(22.)).mr(px(6.)).p(px(2.)).flex_none().flex().items_center().justify_center().child(page_icon(&p.icon)))
         // A page block's title: body size.
         .child(div().flex_1().min_w_0().text_size(px(15.)).line_height(px(22.)).text_color(Theme::text()).line_clamp(2).child(display_title(&p.title)))
         .on_mouse_down(

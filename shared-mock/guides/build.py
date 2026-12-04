@@ -142,6 +142,6 @@ for k, parent, _ in order:
     options = {key: value for key, value in meta.items() if key not in ("id", "created", "modified")}
     notes.append({"id": ids[k], "title": titles[k], "filename": f"{ids[k]}.xml", "parentId": ids[parent] if parent else None,
                   "createdAt": stamp(meta["created"]), "updatedAt": stamp(meta["modified"]), "options": options})
-manifest = {"version": 4, "notes": sorted(notes, key=lambda n: n["id"]), "trash": []}
+manifest = {"version": 5, "notes": sorted(notes, key=lambda n: n["id"]), "trash": []}
 (out / "quiet.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
 print(out)

@@ -110,7 +110,6 @@ pub(crate) fn summary_text(text: String, mut hits: Vec<Range<usize>>, width: f32
 /// A result's icon: the page's emoji, or the page glyph.
 pub(crate) fn entry_icon(e: &Entry) -> Div {
     match &e.icon {
-        _ if e.meta.markdown => doc_icon_named("doc-md"),
         Some(em) => div().flex_none().size(px(24.)).mr(px(10.)).flex().items_center().justify_center().text_size(px(20.)).child(em.clone()),
         None => doc_icon(),
     }
@@ -120,7 +119,7 @@ pub(crate) fn entry_icon(e: &Entry) -> Div {
 /// a 24 slot.
 pub(crate) fn doc_icon() -> Div { doc_icon_named("doc") }
 
-/// A page glyph by name (`doc`, `doc-md` for a Markdown file), in a 24 slot.
+/// A page glyph by name (`doc`, `doc-md` for Markdown import), in a 24 slot.
 pub(crate) fn doc_icon_named(name: &str) -> Div {
     div()
         .flex_none()

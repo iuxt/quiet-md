@@ -23,12 +23,11 @@ pub(crate) struct Tree<'a> {
 
 impl<'a> Tree<'a> {
     pub fn new(entries: &'a [Entry]) -> Self {
-        let ids: HashSet<&str> = entries.iter().filter(|e| !e.meta.local()).map(|e| e.id.as_str()).collect();
+        let ids: HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         let parent = |e: &'a Entry| e.meta.parent.as_deref().filter(|p| ids.contains(p) && *p != e.id);
         let mut roots: Vec<&Entry> = vec![];
         let mut kids: HashMap<&str, Vec<&Entry>> = HashMap::new();
-        // 本机文件 are not in 我的文档: the sidebar lists them on their own.
-        for e in entries.iter().filter(|e| !e.meta.local()) {
+        for e in entries.iter() {
             match parent(e) {
                 Some(p) => kids.entry(p).or_default().push(e),
                 None => roots.push(e),
@@ -42,7 +41,7 @@ impl<'a> Tree<'a> {
                 stack.extend(kids.get(id).map_or(vec![], |v| v.iter().map(|e| e.id.as_str()).collect()));
             }
         }
-        for e in entries.iter().filter(|e| !e.meta.local()) {
+        for e in entries.iter() {
             if !seen.contains(e.id.as_str()) {
                 seen.insert(&e.id);
                 if let Some(v) = parent(e).and_then(|p| kids.get_mut(p)) {
@@ -132,12 +131,12 @@ impl Workspace {
         let (Some(id), Some(ed)) = (self.current.clone(), self.editor.clone()) else { return };
         let pages = if self.trash_document {
             self.store.list_trash_in(Some(&id)).into_iter()
-                .map(|e| SubPage { id: e.id, title: e.title, icon: e.icon, markdown: e.meta.markdown }).collect()
+                .map(|e| SubPage { id: e.id, title: e.title, icon: e.icon }).collect()
         } else {
             let mut children: Vec<_> = self.entries.iter().filter(|e| e.meta.parent.as_deref() == Some(id.as_str())).collect();
             children.sort_by(|a, b| (a.meta.place(), &a.id).cmp(&(b.meta.place(), &b.id)));
             children.into_iter().map(|e| SubPage {
-                id: e.id.clone(), title: e.title.clone(), icon: e.icon.clone(), markdown: e.meta.markdown,
+                id: e.id.clone(), title: e.title.clone(), icon: e.icon.clone(),
             }).collect()
         };
         ed.update(cx, |e, cx| e.set_sub_pages(pages, cx));
@@ -262,7 +261,7 @@ impl Workspace {
         let title = |t: String| div().ml(px(9.)).flex_1().min_w_0().text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(t));
         let page_icon = |e: &Entry| match &e.icon {
             Some(em) => div().size(px(16.)).flex_none().flex().items_center().justify_center().text_size(px(14.)).child(em.clone()).into_any_element(),
-            None => icon(if e.meta.markdown { "doc-md" } else { "doc" }, 16., Theme::icon()).into_any_element(),
+            None => icon("doc", 16., Theme::icon()).into_any_element(),
         };
         let mut list = div().id("move-tree").flex_1().min_w_0().px(px(8.)).py(px(12.)).overflow_y_scroll().track_scroll(&dlg.scroll);
         if q.is_empty() {
@@ -320,7 +319,7 @@ impl Workspace {
                 );
             }
         } else {
-            let hits: Vec<&Entry> = self.entries.iter().filter(|e| !e.meta.local() && !hidden.contains(&e.id) && display_title(&e.title).to_lowercase().contains(&q)).collect();
+            let hits: Vec<&Entry> = self.entries.iter().filter(|e| !hidden.contains(&e.id) && display_title(&e.title).to_lowercase().contains(&q)).collect();
             if hits.is_empty() {
                 list = list.child(div().pt(px(80.)).flex().justify_center().text_size(px(theme::ui_font())).text_color(Theme::text_caption()).child(crate::settings::text("无搜索结果")));
             }

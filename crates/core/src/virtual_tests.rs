@@ -16,24 +16,24 @@ fn default_library_uses_nested_documents_and_fixed_body_files_without_git() {
     assert!(!s.git_enabled());
     let a = s.create_from_in(&doc("Projects"), None).unwrap(); let b = s.create_from_in(&doc("Nested"), Some(&a)).unwrap();
     let id = s.create_from_in(&doc("Title"), Some(&b)).unwrap();
-    let md = s.create_markdown_in(&doc("Title"), "---\nkeep: true\n---\n", Some(&b)).unwrap();
-    let path = s.file_path(&id).unwrap(); let md_path = s.file_path(&md).unwrap();
+    let second = s.create_from_in(&doc("Title"), Some(&b)).unwrap();
+    let path = s.file_path(&id).unwrap(); let second_path = s.file_path(&second).unwrap();
     assert_eq!(path, lib.0.join(format!("Notes/{id}.xml")));
-    assert_eq!(md_path, lib.0.join(format!("Notes/{md}.md")));
+    assert_eq!(second_path, lib.0.join(format!("Notes/{second}.xml")));
     let bytes = std::fs::read(&path).unwrap(); let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
-    let md_bytes = std::fs::read(&md_path).unwrap();
+    let second_bytes = std::fs::read(&second_path).unwrap();
     s.set_parent(&a, Some(&b)).unwrap_err();
     s.set_parent(&b, None).unwrap(); s.set_parent(&id, Some(&a)).unwrap();
-    s.rename(&a, "Renamed folder").unwrap(); s.rename(&id, "New title").unwrap(); s.rename(&md, "New Markdown title").unwrap();
+    s.rename(&a, "Renamed folder").unwrap(); s.rename(&id, "New title").unwrap(); s.rename(&second, "New child title").unwrap();
     assert!(!lib.0.join("quiet.json.bak").exists());
     assert_eq!(std::fs::read(&path).unwrap(), bytes); assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp);
-    assert_eq!(std::fs::read(&md_path).unwrap(), md_bytes); assert_eq!(s.file_path(&id).unwrap(), path);
+    assert_eq!(std::fs::read(&second_path).unwrap(), second_bytes); assert_eq!(s.file_path(&id).unwrap(), path);
     assert!(!lib.0.join("Projects").exists()); assert!(!lib.0.join("Renamed folder").exists());
     let manifest = lib.manifest();
     assert_eq!(manifest.version, crate::manifest::VERSION); assert_eq!(manifest.notes.len(), 4);
     let note = manifest.notes.iter().find(|n| n.id == id).unwrap(); assert_eq!(note.parent.as_deref(), Some(a.as_str())); assert_eq!(note.title, "New title");
     let mut reopened = lib.open(); assert_eq!(reopened.load(&id).unwrap().title.text, "New title");
-    assert_eq!(reopened.list().iter().find(|e| e.id == md).unwrap().title, "New Markdown title");
+    assert_eq!(reopened.list().iter().find(|e| e.id == second).unwrap().title, "New child title");
 }
 
 #[test]
@@ -80,8 +80,8 @@ fn trash_opens_parent_and_child_documents_and_history_without_writing_bodies() {
     let folder = s.create_from_in(&doc("Deleted folder"), None).unwrap(); let nested = s.create_from_in(&doc("Nested"), Some(&folder)).unwrap();
     let xml = s.create_from_in(&doc("Stored title"), Some(&nested)).unwrap();
     s.rename(&xml, "Manifest title").unwrap();
-    let md = s.create_markdown_in(&doc("Markdown title"), "# Heading\n\n![Image](../Images/picture.png)\n", Some(&nested)).unwrap();
-    let ids = [&xml, &md];
+    let second = s.create_from_in(&crate::docxml::parse("<title>Image note</title><h1>Heading</h1><img path=\"Images/picture.png\"/>").unwrap(), Some(&nested)).unwrap();
+    let ids = [&xml, &second];
     let bodies: Vec<_> = ids.iter().map(|id| (s.file_path(id).unwrap(), std::fs::read(s.file_path(id).unwrap()).unwrap())).collect();
     for id in ids { assert!(s.save_version_now(id).unwrap()); }
     s.delete(&folder).unwrap();
@@ -92,10 +92,10 @@ fn trash_opens_parent_and_child_documents_and_history_without_writing_bodies() {
     assert_eq!(reopened.list_trash_in(Some(&nested)).len(), 2);
     assert_eq!(reopened.load_trash(&folder).unwrap().title.text, "Deleted folder");
     assert_eq!(reopened.load_trash(&xml).unwrap().title.text, "Manifest title");
-    let markdown = reopened.load_trash(&md).unwrap();
-    assert_eq!(markdown.title.text, "Markdown title"); assert!(markdown.plain_text().contains("Heading"));
-    assert!(Path::new(&markdown.asset_sources()[0]).ends_with("Images/picture.png"));
-    for id in [&xml, &md] {
+    let image_note = reopened.load_trash(&second).unwrap();
+    assert_eq!(image_note.title.text, "Image note"); assert!(image_note.plain_text().contains("Heading"));
+    assert!(Path::new(&image_note.asset_sources()[0]).ends_with("Images/picture.png"));
+    for id in [&xml, &second] {
         let versions = reopened.versions(id); assert_eq!(versions.len(), 1);
         let name = &versions[0].name;
         assert!(!reopened.version_document(id, name).unwrap().title.text.is_empty());
@@ -107,8 +107,8 @@ fn trash_opens_parent_and_child_documents_and_history_without_writing_bodies() {
     }
     assert_eq!(std::fs::read(lib.0.join("quiet.json")).unwrap(), manifest);
     for (path, bytes) in bodies { assert_eq!(std::fs::read(path).unwrap(), bytes); }
-    let name = reopened.versions(&md)[0].name.clone(); reopened.delete_version(&md, &name).unwrap();
-    assert!(reopened.versions(&md).is_empty());
+    let name = reopened.versions(&second)[0].name.clone(); reopened.delete_version(&second, &name).unwrap();
+    assert!(reopened.versions(&second).is_empty());
     reopened.restore(&folder).unwrap();
     assert_eq!(reopened.versions(&xml)[0].label.as_deref(), Some("Before deletion"));
     assert_eq!(reopened.load(&xml).unwrap().title.text, "Manifest title");
@@ -141,6 +141,12 @@ fn invalid_manifests_are_rejected_and_unknown_fields_survive_writes() {
     assert_eq!(std::fs::read(&backup).unwrap(), previous);
     let valid = lib.manifest(); assert_eq!(valid.extra["custom"]["keep"], true); assert_eq!(valid.notes.iter().find(|n| n.id == id).unwrap().extra["sourcePath"], "old/path.md");
     let mut bad = valid.clone(); bad.notes[0].filename = "../outside.xml".into(); assert!(bad.validate().is_err());
+    let mut bad = valid.clone(); bad.notes[0].filename = format!("{}.md", bad.notes[0].id); assert!(bad.validate().is_err());
+    let mut bad = valid.clone(); bad.trash.push(crate::manifest::Deleted {
+        id: id.clone(), title: String::new(), filename: format!("{id}.md"), parent: None,
+        created: 0, modified: 0, deleted: 1, root: None, options: Default::default(), extra: Default::default(),
+    });
+    bad.notes.retain(|note| note.id != id); assert!(bad.validate().is_err());
     let mut bad = valid.clone(); bad.notes.iter_mut().find(|n| n.id == id).unwrap().parent = Some(id.clone()); assert!(bad.validate().is_err());
     let mut bad = valid.clone(); bad.notes.iter_mut().find(|n| n.id == folder).unwrap().parent = Some(id.clone()); assert!(bad.validate().is_err());
     let mut bad = valid; bad.notes.push(bad.notes[0].clone()); assert!(bad.validate().is_err());
@@ -170,7 +176,7 @@ fn save_rechecks_manifest_after_same_size_external_change() {
 }
 
 #[test]
-fn virtual_markdown_assets_stay_relative_and_git_moves_only_change_manifest() {
+fn virtual_assets_stay_relative_and_git_moves_only_change_manifest() {
     use crate::{model::{Block, BlockKind, RichText}, git::{LibraryRepo, Config}};
     let lib = Library::new(); let mut s = lib.open();
     let shape = Store::shape_at(&lib.0);
@@ -179,11 +185,11 @@ fn virtual_markdown_assets_stay_relative_and_git_moves_only_change_manifest() {
     std::fs::write(lib.0.join("Files/attachment.md"), b"attachment").unwrap();
     assert_eq!(Store::shape_at(&lib.0), shape);
     let mut document = doc("Images"); document.blocks = vec![Block::new(BlockKind::Image { src_kind: "path".into(), src: "Images/test.png".into(), width: None, height: None, caption: None, crop: None }, RichText::default())];
-    let id = s.create_markdown(&document, "").unwrap(); let path = s.file_path(&id).unwrap();
-    assert!(std::fs::read_to_string(&path).unwrap().contains(&format!("../Images/{id}/")));
+    let id = s.create_from(&document).unwrap(); let path = s.file_path(&id).unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().contains(&format!("Images/{id}/")));
     let sources = s.load(&id).unwrap().asset_sources();
-    assert!(Path::new(&sources[0]).starts_with(lib.0.join("Images").join(&id)));
-    assert_eq!(std::fs::read(&sources[0]).unwrap(), b"picture");
+    assert!(Path::new(&sources[0]).starts_with(Path::new("Images").join(&id)));
+    assert_eq!(std::fs::read(lib.0.join(&sources[0])).unwrap(), b"picture");
     let loaded = s.load_for_edit(&id, false).unwrap(); s.save(&id, &loaded).unwrap();
     assert!(!std::fs::read_to_string(&path).unwrap().contains(lib.0.to_str().unwrap()));
     let folder = s.create_from_in(&doc("Virtual"), None).unwrap(); s.enable_git().unwrap();
@@ -210,9 +216,9 @@ fn pasting_an_image_copies_original_bytes_into_the_destination_note() {
     original.blocks = vec![Block::new(BlockKind::Table(Table { col_widths: vec![120.], header_rows: 0, header_col: false, rows: vec![vec![cell]] }), RichText::default())];
     store.save(&a, &original).unwrap();
     let mut pasted = docxml::parse(&docxml::serialize(&original)).unwrap().blocks;
-    Store::copy_pasted_assets(&lib.0, &a, &mut pasted, false).unwrap();
+    Store::copy_pasted_assets(&lib.0, &a, &mut pasted).unwrap();
     assert_eq!(std::fs::read_dir(lib.0.join("Images").join(&a)).unwrap().count(), 1);
-    Store::copy_pasted_assets(&lib.0, &b, &mut pasted, false).unwrap();
+    Store::copy_pasted_assets(&lib.0, &b, &mut pasted).unwrap();
     let mut target = doc("B");
     target.blocks = vec![Block::text("")];
     let mut editor = crate::editor::core::Core::new(target);
@@ -224,7 +230,7 @@ fn pasting_an_image_copies_original_bytes_into_the_destination_note() {
     store.save(&b, &destination).unwrap();
     assert_eq!(store.load(&a).unwrap().asset_sources(), [src.as_str()]);
     let mut pasted_again = docxml::parse(&docxml::serialize(&original)).unwrap().blocks;
-    Store::copy_pasted_assets(&lib.0, &b, &mut pasted_again, false).unwrap();
+    Store::copy_pasted_assets(&lib.0, &b, &mut pasted_again).unwrap();
     assert_eq!(std::fs::read_dir(lib.0.join("Images").join(&b)).unwrap().count(), 1);
     std::fs::write(lib.0.join(src), b"changed original").unwrap();
     let loaded = store.load(&b).unwrap();
@@ -254,7 +260,7 @@ fn copies_and_imports_keep_inline_files_drawings_and_previews_with_their_note() 
     let mut copied = docxml::parse(&xml).unwrap();
     copied.title = crate::model::RichText::plain("Target");
     let before_paste = copied.asset_sources();
-    Store::copy_pasted_assets(&lib.0, &target, &mut copied.blocks, false).unwrap();
+    Store::copy_pasted_assets(&lib.0, &target, &mut copied.blocks).unwrap();
     let owned = copied.asset_sources();
     assert_eq!(owned.len(), 4);
     for (src, dest) in before_paste.iter().zip(&owned) {
@@ -285,17 +291,17 @@ fn copies_and_imports_keep_inline_files_drawings_and_previews_with_their_note() 
 fn markdown_attachment_links_get_owned_paths_and_keep_their_labels() {
     let lib = Library::new(); let mut store = lib.open();
     let source = store.create_from(&doc("Source")).unwrap();
-    let target = store.create_markdown(&doc("Target"), "").unwrap();
+    let target = store.create_from(&doc("Target")).unwrap();
     let path = format!("Files/{source}/My report.pdf");
     std::fs::create_dir_all(lib.0.join("Files").join(&source)).unwrap();
     std::fs::write(lib.0.join(&path), b"report").unwrap();
     let clipboard = format!("[**Report**](../%46iles/{source}/My%20report.pdf#page=2)");
     let mut copied = crate::markdown::parse_file(&clipboard, "Target", None);
-    Store::copy_pasted_assets(&lib.0, &target, &mut copied.blocks, true).unwrap();
+    Store::copy_pasted_assets(&lib.0, &target, &mut copied.blocks).unwrap();
     store.save(&target, &copied).unwrap();
     let text = std::fs::read_to_string(store.file_path(&target).unwrap()).unwrap();
-    assert!(text.contains(&format!("[**Report**](../Files/{target}/")), "{text}");
-    assert!(text.contains("My%20report.pdf#page=2)"), "{text}");
+    assert!(text.contains(&format!("href=\"Files/{target}/")), "{text}");
+    assert!(text.contains("My%20report.pdf#page=2\""), "{text}");
     let saved = store.load(&target).unwrap();
     let assets = saved.asset_sources();
     let link = assets[0].split('#').next().unwrap();
@@ -317,16 +323,14 @@ fn editing_a_legacy_drawing_copies_before_updating() {
 
 #[test]
 fn metadata_title_conflicts_do_not_overwrite_another_instances_rename() {
-    for markdown in [false, true] {
-        let lib = Library::new(); let mut a = lib.open();
-        let id = if markdown { a.create_markdown(&doc("Old"), "").unwrap() } else { a.create_from(&doc("Old")).unwrap() };
-        let loaded = a.load_for_edit(&id, false).unwrap(); let mut b = lib.open(); b.rename(&id, "Other title").unwrap();
-        assert!(a.save(&id, &loaded).unwrap_err().to_string().contains("标题"));
-        assert_eq!(lib.open().load(&id).unwrap().title.text, "Other title");
-        let fresh = a.load_for_edit(&id, false).unwrap(); a.save(&id, &fresh).unwrap();
-        a.rename(&id, "Same app").unwrap(); a.accept_file_title(&id, "Same app").unwrap();
-        a.save(&id, &doc("Same app")).unwrap();
-    }
+    let lib = Library::new(); let mut a = lib.open();
+    let id = a.create_from(&doc("Old")).unwrap();
+    let loaded = a.load_for_edit(&id, false).unwrap(); let mut b = lib.open(); b.rename(&id, "Other title").unwrap();
+    assert!(a.save(&id, &loaded).unwrap_err().to_string().contains("标题"));
+    assert_eq!(lib.open().load(&id).unwrap().title.text, "Other title");
+    let fresh = a.load_for_edit(&id, false).unwrap(); a.save(&id, &fresh).unwrap();
+    a.rename(&id, "Same app").unwrap(); a.accept_file_title(&id, "Same app").unwrap();
+    a.save(&id, &doc("Same app")).unwrap();
 }
 
 #[test]
@@ -361,13 +365,10 @@ fn deeply_nested_virtual_folders_restore_in_parent_order() {
 }
 
 #[test]
-fn virtual_library_keeps_local_file_names_and_reuses_its_body_cache() {
+fn virtual_library_reuses_its_body_cache() {
     let lib = Library::new(); let mut s = lib.open(); let id = s.create_from(&doc("Cached note")).unwrap(); s.list();
     let mut reopened = lib.open(); assert!(reopened.parsed.contains_key(&id));
-    let path = lib.0.join("External.md"); std::fs::write(&path, "# Body\n").unwrap();
-    let local = reopened.open_local(&path).unwrap(); reopened.list(); reopened.rename(&local, "Renamed file").unwrap();
-    assert_eq!(reopened.list().iter().find(|e| e.id == local).unwrap().title, "Renamed file");
-    assert!(lib.0.join("Renamed file.md").is_file()); assert_eq!(lib.manifest().notes.len(), 1);
+    assert_eq!(reopened.list()[0].title, "Cached note");
 }
 
 #[test]
@@ -375,9 +376,9 @@ fn trash_keeps_bodies_metadata_and_history_until_restored() {
     let lib = Library::new(); let mut s = lib.open();
     let root = s.create_from_in(&doc("Root"), None).unwrap(); let child = s.create_from_in(&doc("Child"), Some(&root)).unwrap();
     let xml = s.create_from_in(&doc("XML"), Some(&child)).unwrap();
-    let md = s.create_markdown_in(&doc("Markdown"), "# Markdown\n\nKeep **everything**.\n", Some(&child)).unwrap();
+    let second = s.create_from_in(&crate::markdown::parse_file("Keep **everything**.\n", "Second child", None), Some(&child)).unwrap();
     s.save_version_now(&xml).unwrap();
-    let bodies: Vec<_> = [&xml, &md].into_iter().map(|id| (id.clone(), s.file_path(id).unwrap(), std::fs::read(s.file_path(id).unwrap()).unwrap())).collect();
+    let bodies: Vec<_> = [&xml, &second].into_iter().map(|id| (id.clone(), s.file_path(id).unwrap(), std::fs::read(s.file_path(id).unwrap()).unwrap())).collect();
     s.delete(&root).unwrap();
     let mut manifest = lib.manifest(); for t in &mut manifest.trash { t.deleted = 1; }
     save_json(&lib.0.join("quiet.json"), &manifest).unwrap();
@@ -399,7 +400,7 @@ fn permanently_delete_removes_owned_files_and_preserves_git_history() {
     use crate::git::{Config, LibraryRepo};
     let lib = Library::new(); let mut store = lib.open();
     let parent = store.create_from(&doc("Parent")).unwrap();
-    let child = store.create_markdown_in(&doc("Child"), "---\nkeep: true\n---\n", Some(&parent)).unwrap();
+    let child = store.create_from_in(&doc("Child"), Some(&parent)).unwrap();
     let separate = store.create_from_in(&doc("Previously trashed"), Some(&parent)).unwrap();
     let live = store.create_from(&doc("Live")).unwrap();
     let mut peer = lib.open();
@@ -452,25 +453,23 @@ fn permanently_delete_removes_owned_files_and_preserves_git_history() {
 
 #[test]
 fn trash_changes_only_metadata_and_never_readopts_bodies() {
-    for markdown in [false, true] {
-        let lib = Library::new(); let mut a = lib.open(); let mut b = lib.open();
-        let id = if markdown { a.create_markdown(&doc("Markdown"), "# Keep body\n").unwrap() } else { a.create_from(&doc("XML")).unwrap() };
-        let path = a.file_path(&id).unwrap(); let bytes = std::fs::read(&path).unwrap();
-        let metadata = std::fs::metadata(&path).unwrap();
-        let check_body = || {
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
-            assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), metadata.modified().unwrap());
-            #[cfg(unix)] { use std::os::unix::fs::MetadataExt; assert_eq!(std::fs::metadata(&path).unwrap().ino(), metadata.ino()); }
-        };
-        a.delete(&id).unwrap(); check_body();
-        let manifest = lib.manifest(); assert!(manifest.notes.is_empty());
-        assert_eq!(manifest.trash[0].body_rel(), format!("Notes/{}.{}", id, if markdown { "md" } else { "xml" }));
-        assert!(!lib.0.join(".quiet/trash").exists());
-        assert!(a.list().is_empty()); assert!(b.list().is_empty()); assert_eq!(b.list_trash()[0].id, id);
-        let mut reopened = lib.open(); assert!(reopened.list().is_empty()); assert_eq!(reopened.list_trash()[0].id, id); check_body();
-        reopened.restore(&id).unwrap(); check_body();
-        assert!(a.list_trash().is_empty()); assert_eq!(b.list()[0].id, id);
-    }
+    let lib = Library::new(); let mut a = lib.open(); let mut b = lib.open();
+    let id = a.create_from(&doc("XML")).unwrap();
+    let path = a.file_path(&id).unwrap(); let bytes = std::fs::read(&path).unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let check_body = || {
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), metadata.modified().unwrap());
+        #[cfg(unix)] { use std::os::unix::fs::MetadataExt; assert_eq!(std::fs::metadata(&path).unwrap().ino(), metadata.ino()); }
+    };
+    a.delete(&id).unwrap(); check_body();
+    let manifest = lib.manifest(); assert!(manifest.notes.is_empty());
+    assert_eq!(manifest.trash[0].body_rel(), format!("Notes/{id}.xml"));
+    assert!(!lib.0.join(".quiet/trash").exists());
+    assert!(a.list().is_empty()); assert!(b.list().is_empty()); assert_eq!(b.list_trash()[0].id, id);
+    let mut reopened = lib.open(); assert!(reopened.list().is_empty()); assert_eq!(reopened.list_trash()[0].id, id); check_body();
+    reopened.restore(&id).unwrap(); check_body();
+    assert!(a.list_trash().is_empty()); assert_eq!(b.list()[0].id, id);
 }
 
 
@@ -482,7 +481,7 @@ fn invalid_manifest_versions_are_refused_without_changing_the_library() {
     let body = std::fs::read(store.path(&id)).unwrap();
     let path = lib.0.join(FILE);
     let mut manifest = lib.manifest();
-    for version in [0, 1, 2, 3, crate::manifest::VERSION + 1] {
+    for version in [0, 1, 2, 3, 4, crate::manifest::VERSION + 1] {
         manifest.version = version;
         let bytes = serde_json::to_vec(&manifest).unwrap();
         std::fs::write(&path, &bytes).unwrap();
@@ -503,7 +502,7 @@ fn invalid_manifest_versions_are_refused_without_changing_the_library() {
 #[test]
 fn restoring_a_deleted_branch_keeps_independent_deletions_in_trash() {
     let lib = Library::new(); let mut s = lib.open();
-    let root = s.create_markdown(&doc("Markdown parent"), "").unwrap();
+    let root = s.create_from(&doc("Parent")).unwrap();
     let branch = s.create_from_in(&doc("Branch"), Some(&root)).unwrap();
     let leaf = s.create_from_in(&doc("Leaf"), Some(&branch)).unwrap();
     let separate = s.create_from_in(&doc("Deleted earlier"), Some(&branch)).unwrap();

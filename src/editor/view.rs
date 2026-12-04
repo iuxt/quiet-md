@@ -52,7 +52,6 @@ pub struct SubPage {
     pub id: String,
     pub title: String,
     pub icon: Option<String>,
-    pub markdown: bool,
 }
 
 /// Open slash menu: `trigger` is the byte offset of `/` (or `、`), `start`
@@ -253,9 +252,6 @@ pub struct Editor {
     pub created: u64,
     /// 阅读模式 (`reading.rs`), and the document as it was when it began.
     pub read_only: bool,
-    /// A Markdown file: only what Markdown can hold is offered (no colors,
-    /// alignment, callouts, columns, add-on blocks, icon or cover).
-    pub markdown: bool,
     pub(super) ro_doc: Option<crate::model::Document>,
     /// 版本历史 preview: this snapshot is not the live document. Only the
     /// hint text differs from 阅读模式.
@@ -479,7 +475,6 @@ impl Editor {
             modified,
             created: modified,
             read_only: false,
-            markdown: false,
             ro_doc: None,
             preview: false,
             trashed: false,
@@ -711,8 +706,7 @@ impl Editor {
         };
         let (grid, with_text) = (self.slash_grid(), self.slash_grid_text());
         let ranked: Vec<usize> =
-            ranked.into_iter().filter(|i| menus::SLASH_ITEMS[*i].group != 0 || menus::basic_visible(menus::SLASH_ITEMS[*i].kind, grid, with_text))
-                .filter(|i| !self.markdown || menus::markdown_ok(menus::SLASH_ITEMS[*i].kind)).collect();
+            ranked.into_iter().filter(|i| menus::SLASH_ITEMS[*i].group != 0 || menus::basic_visible(menus::SLASH_ITEMS[*i].kind, grid, with_text)).collect();
         let mut groups: Vec<usize> = vec![];
         for i in &ranked {
             let g = menus::SLASH_ITEMS[*i].group;
@@ -1122,7 +1116,6 @@ impl Editor {
 
     /// Text color / background from the color panel (None = default).
     pub fn apply_color(&mut self, text: Option<Option<ColorName>>, bg: Option<Option<ColorName>>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.markdown { return; }
         if let Some(t) = &text {
             self.last_color.0 = t.clone();
         }
@@ -1261,14 +1254,6 @@ impl Editor {
     }
 
     pub fn align(&mut self, a: Align, window: &mut Window, cx: &mut Context<Self>) {
-        // A Markdown file keeps alignment only as a table column's.
-        if self.markdown {
-            if self.core.cell_sel.is_some() || self.core.cell_of(self.core.sel.head.block).is_some() {
-                self.core.table_align_columns(a);
-                self.changed(window, cx);
-            }
-            return;
-        }
         let ids = self.core.selected_blocks();
         self.core.set_align(&ids, a);
         self.changed(window, cx);
@@ -1887,8 +1872,7 @@ impl Editor {
         let cells = self.core.cell_sel.is_some();
         let whole = !cells && !self.core.in_block_mode() && self.core.sel.is_collapsed();
         let blocks = if cells { self.core.selected_cells_content() } else if whole { self.core.doc.blocks.clone() } else { self.core.selected_blocks_content() };
-        // A Markdown file's title is its file name, not a line in it.
-        let title = (whole && !self.markdown).then(|| self.core.doc.title.plain_text());
+        let title = whole.then(|| self.core.doc.title.plain_text());
         let text = crate::markdown::clipboard(title.as_deref(), &blocks, &crate::store::Store::root_dir());
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
@@ -1963,7 +1947,7 @@ impl Editor {
         let head = self.core.sel.head.block;
         let rich_target = head != TITLE && !self.core.is_code(head);
         let root = crate::store::Store::root_dir();
-        let prepare = |blocks: &mut [Block]| crate::store::Store::copy_pasted_assets(&root, &self.document_id, blocks, self.markdown);
+        let prepare = |blocks: &mut [Block]| crate::store::Store::copy_pasted_assets(&root, &self.document_id, blocks);
         let internal = meta.and_then(|xml| docxml::parse(&xml).ok()).filter(|d| !d.blocks.is_empty());
         let html = match &fake {
             Some(f) => f.html.clone(),

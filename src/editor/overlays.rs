@@ -737,8 +737,7 @@ impl Editor {
             })
         };
         let mut m = menu().id("block-menu").occlude().w(px(MENU_W)).py(px(MENU_PAD_Y)).flex().flex_col();
-        let mut turn = shape.turn_items();
-        if self.markdown { turn.retain(|t| !matches!((t.kind)(), BlockKind::Callout { .. })); }
+        let turn = shape.turn_items();
         if !turn.is_empty() {
             // A callout's grid shows what its content is, next to 高亮块 itself.
             let current = |k: &BlockKind| match &kind {
@@ -773,12 +772,12 @@ impl Editor {
         // Grid: 2 rows of 24 + 12 gap + 4+4 padding, then a 9px separator.
         let indent_y = MENU_PAD_Y + if turn.is_empty() { 0. } else { 4. + 24. * 2. + 12. + 4. + 9. };
         // Text blocks get 缩进和对齐 and 颜色; the rest only indent.
-        let (indent_icon, indent_label) = if shape == menus::MenuShape::Text && !self.markdown { ("indent-align", crate::settings::text("缩进和对齐")) } else { ("indent-increase", crate::settings::text("缩进")) };
+        let (indent_icon, indent_label) = if shape == menus::MenuShape::Text { ("indent-align", crate::settings::text("缩进和对齐")) } else { ("indent-increase", crate::settings::text("缩进")) };
         m = m.child(
             row("bm-indent", indent_icon, indent_label, Some("›"), sub == Some(BlockSub::Indent))
                 .on_mouse_move(set_sub(Some(BlockSub::Indent))),
         );
-        let colorable = shape == menus::MenuShape::Text && !self.markdown;
+        let colorable = shape == menus::MenuShape::Text;
         if colorable {
             m = m.child(row("bm-color", "palette", crate::settings::text("颜色"), Some("›"), sub == Some(BlockSub::Color)).on_mouse_move(set_sub(Some(BlockSub::Color))));
         }
@@ -827,7 +826,7 @@ impl Editor {
                         .top(px(indent_y - MENU_PAD_Y))
                         .w(px(MENU_W))
                         .py(px(MENU_PAD_Y))
-                        .when(shape == menus::MenuShape::Text && !self.markdown, |d| {
+                        .when(shape == menus::MenuShape::Text, |d| {
                             d.child(align_row("al-l", "align-left", crate::settings::text("左对齐"), crate::shortcuts::hint("editor::AlignLeft", "⌘ + Shift + L"), Align::Left))
                                 .child(align_row("al-c", "align-center", crate::settings::text("居中对齐"), crate::shortcuts::hint("editor::AlignCenter", "⌘ + Shift + E"), Align::Center))
                                 .child(align_row("al-r", "align-right", crate::settings::text("右对齐"), crate::shortcuts::hint("editor::AlignRight", "⌘ + Shift + R"), Align::Right))
@@ -1396,7 +1395,7 @@ impl Editor {
                     .on_mouse_down(MouseButton::Left, open(Menu::TurnInto)),
             )
             .child(sep())
-            .when(!self.markdown, |d| d.child(
+            .child(
                 btn("tb-align")
                     .w(px(44.))
                     .gap(px(6.))
@@ -1406,7 +1405,7 @@ impl Editor {
                     .on_hover(hover(Menu::Align))
                     .on_mouse_down(MouseButton::Left, open(Menu::Align)),
             )
-            .child(sep()))
+            .child(sep())
             .child(mark_btn("tb-b", "bold", crate::settings::text("粗体"), crate::shortcuts::hint("editor::Bold", "⌘ + B"), Some(crate::settings::text("**文本** 空格")), Mark::Bold, |m| m.bold))
             .child(mark_btn("tb-s", "strikethrough", crate::settings::text("删除线"), crate::shortcuts::hint("editor::Strike", "⌘ + Shift + X"), Some(crate::settings::text("~~文本~~ 空格")), Mark::Strike, |m| m.strike))
             .child(mark_btn("tb-i", "italic", crate::settings::text("斜体"), crate::shortcuts::hint("editor::Italic", "⌘ + I"), Some(crate::settings::text("*文本* 空格")), Mark::Italic, |m| m.italic))
@@ -1425,7 +1424,7 @@ impl Editor {
                     ),
             )
             .child(mark_btn("tb-code", "code", crate::settings::text("代码"), crate::shortcuts::hint("editor::InlineCode", "⌘ + Control + C"), Some(crate::settings::text("`代码`")), Mark::Code, |m| m.code))
-            .when(!self.markdown, |d| d.child(color_btn))
+            .child(color_btn)
             .child(div().mx(px(4.)).w(px(1.)).h(px(40.)).bg(Theme::line_border()))
             .child(
                 btn("tb-more")
@@ -1448,9 +1447,6 @@ impl Editor {
                 let mut list = menu().id("tb-turn-menu").occlude().w(px(200.)).py(px(MENU_PAD_Y)).max_h(turn_height).overflow_y_scroll().on_scroll_wheel(|_, _, cx| cx.stop_propagation());
                 for (i, it) in TURN_ITEMS.iter().enumerate() {
                     let k = (it.kind)();
-                    if self.markdown && matches!(k, BlockKind::Callout { .. }) {
-                        continue;
-                    }
                     let active = menus::same_kind(&head_kind, &k);
                     list = list.child(
                         row(("tt", i), it.icon, it.label, None, false)
@@ -1623,10 +1619,7 @@ impl Editor {
             (r.top, s.kind != CellSelKind::Range)
         };
         let (rect, table_top) = self.cell_sel_rect()?;
-        // A Markdown file keeps only a column's alignment, no colours or
-        // vertical alignment, so those are left out (as on the text toolbar).
-        let md = self.markdown;
-        let w = TABLE_TB_W + if whole { 17. + 24. } else { 0. } - if md { 24. + 17. + 8. + 44. } else { 0. };
+        let w = TABLE_TB_W + if whole { 17. + 24. } else { 0. };
         let viewport = self.list.viewport_bounds();
         let pane_left = viewport.left() + px(12.);
         let pane_right = viewport.right() - px(12.);
@@ -1758,14 +1751,14 @@ impl Editor {
             .items_center()
             .gap(px(8.))
             .child(merge_btn)
-            .when(!md, |d| d.child(sep()).child(
+            .child(sep()).child(
                 btn("ttb-bg")
                     .w(px(24.))
                     .when(matches!(dropdown, Some(Menu::CellBg)), |d| d.bg(Theme::fill_hover_strong()))
                     .when(!matches!(dropdown, Some(Menu::CellBg)), |d| d.tip_above(crate::settings::text("单元格背景颜色"), None))
                     .child(icon("palette", 18., Theme::icon()))
                     .on_mouse_down(MouseButton::Left, toggle(Menu::CellBg)),
-            ))
+            )
             .child(sep())
             .child(
                 btn("ttb-turn")
@@ -1794,7 +1787,7 @@ impl Editor {
             .child(mark_btn("ttb-i", "italic", crate::settings::text("斜体"), crate::shortcuts::hint("editor::Italic", "⌘ + I"), Some(crate::settings::text("*文本* 空格")), Mark::Italic, |m| m.italic))
             .child(mark_btn("ttb-u", "underline", crate::settings::text("下划线"), crate::shortcuts::hint("editor::Underline", "⌘ + U"), Some(crate::settings::text("~文本~ 空格")), Mark::Underline, |m| m.underline))
             .child(mark_btn("ttb-code", "code", crate::settings::text("代码"), crate::shortcuts::hint("editor::InlineCode", "⌘ + Control + C"), Some(crate::settings::text("`代码`")), Mark::Code, |m| m.code))
-            .when(!md, |d| d.child(self.color_split("ttb-color", matches!(dropdown, Some(Menu::Color)), cx)));
+            .child(self.color_split("ttb-color", matches!(dropdown, Some(Menu::Color)), cx));
         if whole {
             let label = if s.kind == CellSelKind::Cols { crate::settings::text("删除列") } else { crate::settings::text("删除行") };
             bar = bar.child(sep()).child(
@@ -1822,7 +1815,7 @@ impl Editor {
         }
 
         let x_bg = 8. + 24. + 17.;
-        let x_turn = if md { x_bg } else { x_bg + 24. + 17. };
+        let x_turn = x_bg + 24. + 17.;
         let x_align = x_turn + 44. + 17.;
         let x_color = f32::min(x_align + 44. + 17. + 5. * 32., w - CALLOUT_PANEL_W - 2.).max(0.);
         let drop_el: Option<AnyElement> = match dropdown {
@@ -1887,11 +1880,10 @@ impl Editor {
                     .child(h("tta-l", "align-left", crate::settings::text("左对齐"), crate::shortcuts::hint("editor::AlignLeft", "⌘ + Shift + L"), Align::Left))
                     .child(h("tta-c", "align-center", crate::settings::text("居中对齐"), crate::shortcuts::hint("editor::AlignCenter", "⌘ + Shift + E"), Align::Center))
                     .child(h("tta-r", "align-right", crate::settings::text("右对齐"), crate::shortcuts::hint("editor::AlignRight", "⌘ + Shift + R"), Align::Right))
-                    .when(!md, |d| d
                         .child(separator_h())
                         .child(v("tta-t", "valign-top", crate::settings::text("顶部对齐"), None))
                         .child(v("tta-m", "valign-middle", crate::settings::text("垂直居中"), Some("middle")))
-                        .child(v("tta-b", "valign-bottom", crate::settings::text("底部对齐"), Some("bottom"))));
+                        .child(v("tta-b", "valign-bottom", crate::settings::text("底部对齐"), Some("bottom")));
                 Some(drop(Menu::Align, x_align).child(list).into_any_element())
             }
             Some(Menu::Color) => Some(drop(Menu::Color, x_color).child(self.color_panel(None, cx)).into_any_element()),

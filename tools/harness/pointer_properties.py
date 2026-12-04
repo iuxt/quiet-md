@@ -31,7 +31,7 @@ def fixture(name, target):
     (source / f"Files/{doc_id}/sample.txt").write_text("ATTACHMENT PREVIEW\nSecond line\nThird line\n")
     (source / ".quiet").mkdir()
     (source / "quiet.json").write_text(json.dumps({
-        "version": 4, "trash": [],
+        "version": 5, "trash": [],
         "notes": [{"id": doc_id, "title": "Pointer property regression", "filename": f"{doc_id}.xml", "createdAt": "1970-01-01T00:00:01Z", "updatedAt": "1970-01-01T00:00:01Z"}],
     }))
     (source / ".quiet/preferences.json").write_text(json.dumps({

@@ -1,5 +1,4 @@
-//! 下载为 → Markdown: DocxXML document model to CommonMark/GFM text; and a
-//! Markdown file read and written as itself (`parse_file` / `write_file`).
+//! Import Markdown as documents and export or copy documents as CommonMark/GFM.
 
 use crate::model::*;
 use std::path::{Path, PathBuf};
@@ -13,24 +12,7 @@ pub struct Options<'a> {
     /// 所有内容: images are kept, local ones copied into this folder next to
     /// the .md file. None is 仅文本（不含图片和附件）.
     pub assets: Option<&'a str>,
-    /// Writing a Markdown file as itself: no title line, and images and file
-    /// links keep their sources (made relative to `base` when under it).
-    pub in_place: bool,
-    /// The folder of a Markdown file outside the library; None: one in the library.
-    pub base: Option<&'a Path>,
-    /// Stable library files use paths relative to this library directory.
-    pub relative_from: Option<&'a str>,
-    /// In place, outside the library: the file's name (no extension). The
-    /// library's own images and attachments it uses are copied beside it,
-    /// into `<name>.assets/`.
-    pub name: Option<&'a str>,
-    /// Copies already made: library file → path relative to the .md file.
-    pub copied: Option<&'a std::collections::HashMap<PathBuf, String>>,
-    /// The file as it is on disk: blocks that did not change are written
-    /// back exactly as they are there (with the blank lines between them).
-    pub original: Option<&'a str>,
-    /// With `in_place` and no `base`: local sources as absolute paths (复制为 Markdown).
-    pub absolute: bool,
+
 }
 
 pub struct Export {
@@ -57,7 +39,7 @@ pub fn export(doc: &Document, opts: &Options) -> Export {
     let mut w = Writer::new(opts);
     let mut out = String::new();
     let title = doc.title.text.trim();
-    if !title.is_empty() && !opts.in_place {
+    if !title.is_empty() {
         out.push_str(&format!("# {}\n\n", escape(title)));
     }
     out.push_str(&w.blocks(&doc.blocks));
@@ -71,8 +53,9 @@ pub fn export(doc: &Document, opts: &Options) -> Export {
 /// Markdown text. Equations stay LaTeX; local images and attachments are
 /// linked by their absolute paths, nothing is copied.
 pub fn clipboard(title: Option<&str>, blocks: &[Block], library_root: &Path) -> String {
-    let opts = Options { in_place: true, absolute: true, library_root: Some(library_root), ..Default::default() };
+    let opts = Options { library_root: Some(library_root), ..Default::default() };
     let mut w = Writer::new(&opts);
+    w.clipboard = true;
     let mut out = title.map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("# {}\n\n", escape(t))).unwrap_or_default();
     out.push_str(&w.blocks(blocks));
     let trimmed = out.trim_end().len();
@@ -89,13 +72,14 @@ struct Piece {
 
 struct Writer<'a> {
     missing: usize,
+    clipboard: bool,
     opts: &'a Options<'a>,
     files: Vec<(PathBuf, String)>,
     drawings: Vec<DrawingExport>,
 }
 
 impl<'a> Writer<'a> {
-    fn new(opts: &'a Options<'a>) -> Self { Self { opts, files: vec![], drawings: vec![], missing: 0 } }
+    fn new(opts: &'a Options<'a>) -> Self { Self { opts, files: vec![], drawings: vec![], missing: 0, clipboard: false } }
 
     /// Blocks separated by blank lines; consecutive list items stay tight.
     fn blocks(&mut self, bs: &[Block]) -> String {
@@ -156,8 +140,8 @@ impl<'a> Writer<'a> {
             }
             BlockKind::Divider => "---".into(),
             BlockKind::Drawing(d) => self.drawing(d),
-            BlockKind::Image { src, caption, .. } if self.opts.in_place => {
-                format!("![{}]({})", escape(caption.as_deref().unwrap_or_default()), link_target(&self.keep(src, true)))
+            BlockKind::Image { src, caption, .. } if self.clipboard => {
+                format!("![{}]({})", escape(caption.as_deref().unwrap_or_default()), link_target(&self.absolute_source(src)))
             }
             BlockKind::Image { src, caption, .. } => match self.opts.assets {
                 Some(dir) => {
@@ -182,8 +166,8 @@ impl<'a> Writer<'a> {
     }
 
     fn file_link(&mut self, file: &FileBlock) -> Option<String> {
-        if self.opts.in_place {
-            return (!file.src.is_empty()).then(|| asset_link_target(&self.keep(&file.src, false)));
+        if self.clipboard {
+            return (!file.src.is_empty()).then(|| asset_link_target(&self.absolute_source(&file.src)));
         }
         let dir = self.opts.assets.filter(|_| file.src_kind == "path")?;
         let link = self.image(&file.src, dir);
@@ -196,16 +180,16 @@ impl<'a> Writer<'a> {
         let target = link.split(['#', '?']).next().unwrap_or_default();
         let path = percent_decode(target);
         let path = crate::store::relative_asset_path(&path).unwrap_or(path);
-        let stored = if self.opts.in_place { self.keep(&path, false) } else { self.image(&path, self.opts.assets?) };
+        let stored = if self.clipboard { self.absolute_source(&path) } else { self.image(&path, self.opts.assets?) };
         Some(format!("{}{}", asset_link_target(&stored), &link[target.len()..]))
     }
 
     fn drawing(&mut self, d: &Drawing) -> String {
-        if self.opts.in_place && !d.source.is_empty() {
-            return format!("![Excalidraw {}x{}]({})", d.width, d.height, link_target(&self.keep(&d.source, false)));
+        if self.clipboard && !d.source.is_empty() {
+            return format!("![Excalidraw {}x{}]({})", d.width, d.height, link_target(&self.absolute_source(&d.source)));
         }
-        let (preview, source) = if self.opts.in_place {
-            ((!d.preview.is_empty()).then(|| self.keep(&d.preview, true)), None)
+        let (preview, source) = if self.clipboard {
+            ((!d.preview.is_empty()).then(|| self.absolute_source(&d.preview)), None)
         } else if let Some(dir) = self.opts.assets && (!d.source.is_empty() || !d.preview.is_empty()) {
             let plan = if let Some(n) = self.drawings.iter().position(|p| p.drawing.source == d.source && p.drawing.preview == d.preview) {
                 &self.drawings[n]
@@ -224,14 +208,11 @@ impl<'a> Writer<'a> {
         match source { Some(url) => format!("{image} [Excalidraw]({})", link_target(&url)).trim_start().to_string(), None => image }
     }
 
-    /// A source as the file being written should say it: relative to the
-    /// file's folder when under it; a library asset stays
-    /// relative in the library and becomes absolute outside it.
-    fn keep(&mut self, src: &str, image: bool) -> String {
+    /// Resolve a local resource for Copy as Markdown.
+    fn absolute_source(&self, src: &str) -> String {
         if src.contains("://") && !src.starts_with("file://") || src.starts_with("data:") {
             return src.to_string();
         }
-        if self.opts.base.is_none() && !self.opts.absolute { return src.to_string() }
         let raw = Path::new(src.strip_prefix("file://").unwrap_or(src));
         let root = self.opts.library_root.map(Path::to_path_buf).unwrap_or_else(crate::store::Store::root_dir);
         // Relative sources left after `parse_file` belong to the library.
@@ -239,53 +220,7 @@ impl<'a> Writer<'a> {
             .is_some_and(|p| crate::store::RESOURCE_DIRS.contains(&p)) {
             crate::store::image_path_in(&root, src).unwrap_or_else(|| root.join(raw))
         } else { root.join(raw) };
-        if let Some(from) = self.opts.relative_from && let Ok(rel) = abs.strip_prefix(&root) {
-            let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-            return crate::store::relative(from, &rel);
-        }
-        let Some(base) = self.opts.base else { return abs.to_string_lossy().into_owned() };
-        if let Ok(rel) = abs.strip_prefix(base) {
-            return rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-        }
-        // The library's own image or attachment: a copy beside the file.
-        match self.opts.name.filter(|_| abs.strip_prefix(&root).ok().and_then(|p| p.components().next()).and_then(|p| p.as_os_str().to_str())
-            .is_some_and(|dir| crate::store::RESOURCE_DIRS.contains(&dir)) && abs.is_file()) {
-            Some(name) => self.beside(&abs, base, name, image),
-            None => abs.to_string_lossy().into_owned(),
-        }
-    }
-
-    /// Where a library file goes beside a 本机文件: `<name>.assets/<name>-<n>.<ext>`
-    /// for an image (pasted ones are named by a uuid), the attachment's own
-    /// name otherwise; never over a file already there.
-    fn beside(&mut self, src: &Path, base: &Path, name: &str, image: bool) -> String {
-        if let Some(rel) = self.opts.copied.and_then(|c| c.get(src)).or_else(|| self.files.iter().find(|(p, _)| p == src).map(|(_, r)| r)) {
-            return rel.clone();
-        }
-        let dir = format!("{}.assets", name.replace('/', "_"));
-        let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-        // A library image is `<uuid>` when pasted (no name), `<8 hex>-<name>` when it came from a file.
-        let hex = |s: &str| s.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
-        let own = match stem.split_at_checked(9) {
-            Some((head, rest)) if head.ends_with('-') && hex(head) && !rest.is_empty() && !(stem.len() == 36 && hex(&stem)) => Some(rest.to_string()),
-            _ if image => None,
-            _ => Some(stem.clone()),
-        };
-        let taken = |rel: &str, files: &[(PathBuf, String)]| base.join(rel).exists() || files.iter().any(|(_, r)| r == rel);
-        let mut n = 1;
-        let rel = loop {
-            let file = match (&own, n) {
-                (None, _) => format!("{name}-{n}{ext}"),
-                (Some(own), 1) => format!("{own}{ext}"),
-                (Some(own), _) => format!("{own}-{n}{ext}"),
-            };
-            let rel = format!("{dir}/{file}");
-            if !taken(&rel, &self.files) { break rel; }
-            n += 1;
-        };
-        self.files.push((src.to_path_buf(), rel.clone()));
-        rel
+        abs.to_string_lossy().into_owned()
     }
 
     /// The link for an image: remote ones stay remote, local files get a
@@ -541,164 +476,6 @@ pub fn parse_file(text: &str, title: &str, base: Option<&Path>) -> Document {
     Document { title: RichText::plain(title), icon: None, cover: None, blocks }
 }
 
-/// `doc` written back as a Markdown file, after the file's `front` matter.
-pub fn write_file(doc: &Document, front: &str, base: Option<&Path>) -> String {
-    write_file_with(doc, front, &Options { in_place: true, base, ..Default::default() }).text
-}
-
-/// `write_file` with the copies to make beside a 本机文件 (`Export::files`,
-/// relative to the file's folder).
-pub fn write_file_with(doc: &Document, front: &str, opts: &Options) -> Export {
-    let opts = Options { in_place: true, library_root: opts.library_root, base: opts.base, relative_from: opts.relative_from, name: opts.name, copied: opts.copied, original: opts.original, ..Default::default() };
-    let mut w = Writer::new(&opts);
-    let pieces = w.pieces(&doc.blocks);
-    let canonical = joined(&pieces);
-    // Kept lines must still read back as the document; if a kept spacing
-    // changes what a neighbour means, try again more strictly, then give up
-    // on keeping anything.
-    let body = match opts.original {
-        Some(original) => [false, true].into_iter().map(|strict| preserve(original, &pieces, &opts, strict))
-            .find(|body| reads_as(body, &canonical, &opts)).unwrap_or(canonical),
-        None => canonical,
-    };
-    // A file opening with a `---` line would read back as front matter.
-    let misread = front.is_empty() && !front_matter(&body).0.is_empty();
-    let body = match body.strip_prefix("---\n").filter(|_| misread) { Some(rest) => format!("***\n{rest}"), None => body };
-    let text = if body.trim().is_empty() { front.to_string() } else { format!("{front}{body}") };
-    Export { text, files: w.files, drawings: w.drawings, missing: 0 }
-}
-
-/// The body of `original` (a whole file) rewritten to `pieces`: a piece
-/// that matches one of the file's blocks (same text when written) is that
-/// block's lines as they are; between two such neighbours the file's own
-/// blank lines stay too. Only changed blocks take the written form.
-fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool) -> String {
-    let (_, body) = front_matter(original.trim_start_matches('\u{feff}'));
-    let crlf = body.contains("\r\n");
-    let norm = body.replace("\r\n", "\n");
-    let (mut blocks, spans) = crate::paste::markdown_to_blocks_with_lines(&norm, crate::paste::Off { file: true, alt: true, ..Default::default() });
-    if blocks.len() != spans.len() { return joined(pieces); }
-    if let Some(dir) = opts.base { resolve_images(&mut blocks, dir); }
-    // The file's blocks as written now, each with the lines it came from.
-    let mut old: Vec<(String, (usize, usize))> = vec![];
-    {
-        let mut w = Writer::new(opts);
-        let mut prev_list = false;
-        let mut seq = 0u32;
-        // `pieces` drops empty blocks; walk the same way to keep each span.
-        for (b, span) in blocks.iter().zip(&spans) {
-            let list = b.kind.is_list();
-            match &b.kind {
-                BlockKind::Ordered { seq: Some(n) } => seq = *n,
-                BlockKind::Ordered { seq: None } => seq = if prev_list && seq > 0 { seq + 1 } else { 1 },
-                _ => seq = 0,
-            }
-            let s = w.block(b, seq);
-            if s.is_empty() && !list { continue; }
-            old.push((s, *span));
-            prev_list = list;
-        }
-    }
-    let lines: Vec<&str> = norm.split('\n').collect();
-    let text_of = |(a, b): (usize, usize)| lines[a..b].join("\n");
-    // Lines `[a, b)` as the text between two blocks (each line plus its newline).
-    let gap = |a: usize, b: usize| -> String { std::iter::once("\n".to_string()).chain(lines[a..b].iter().map(|l| format!("{l}\n"))).collect() };
-    let matched = match_pieces(&old.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), &pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>());
-    // Where each piece sits in the file: its block, or for an edited one the
-    // block it replaced (the next unmatched one), so the spacing around an
-    // edit stays the file's too.
-    let used: std::collections::HashSet<usize> = matched.iter().flatten().copied().collect();
-    let mut at: Vec<Option<usize>> = vec![None; pieces.len()];
-    for j in 0..pieces.len() {
-        at[j] = matched[j].or_else(|| {
-            let next = if j == 0 { 0 } else { at[j - 1]? + 1 };
-            (next < old.len() && !used.contains(&next)).then_some(next)
-        });
-    }
-    let mut out = String::new();
-    for (j, p) in pieces.iter().enumerate() {
-        let m = matched[j];
-        match (j, at[j]) {
-            (0, Some(0)) => out.push_str(&lines[..old[0].1.0].iter().map(|l| format!("{l}\n")).collect::<String>()),
-            (0, _) => {}
-            (_, Some(k)) if k > 0 && at[j - 1] == Some(k - 1) => {
-                // The file's spacing, when it means the same: tight (one
-                // line break) where the written form is tight, loose (a blank
-                // line or more) where it is loose. Otherwise `- a` and a new
-                // paragraph `b` would join, or one list read back as two.
-                let g = gap(old[k - 1].1.1, old[k].1.0);
-                let (lines, tight) = (g.matches('\n').count(), p.sep == "\n");
-                let edited = m.is_none() || matched[j - 1].is_none();
-                let keep = if strict { (lines == 1) == tight } else { !edited || (!tight && lines >= 2) };
-                out.push_str(if keep { &g } else { p.sep });
-            }
-            _ => out.push_str(p.sep),
-        }
-        match m {
-            Some(k) => out.push_str(&text_of(old[k].1)),
-            None => out.push_str(&p.text),
-        }
-    }
-    // The file's own ending when its last block is still last.
-    match (at.last().copied().flatten(), old.last()) {
-        (Some(k), Some((_, (_, end)))) if k + 1 == old.len() => {
-            let tail = lines[*end..].join("\n");
-            out.push('\n');
-            out.push_str(&tail);
-            if !out.ends_with('\n') { out.push('\n'); }
-        }
-        _ if out.is_empty() => {}
-        _ => {
-            let n = out.trim_end().len();
-            out.truncate(n);
-            out.push('\n');
-        }
-    }
-    if crlf { out = out.replace('\n', "\r\n"); }
-    out
-}
-
-/// Pieces joined as written, ending in one line break.
-fn joined(pieces: &[Piece]) -> String {
-    pieces.iter().flat_map(|p| [p.sep, p.text.as_str()]).collect::<String>().trim_end().to_string() + "\n"
-}
-
-/// Whether `body` reads back as the blocks that were written as `canonical`.
-fn reads_as(body: &str, canonical: &str, opts: &Options) -> bool {
-    let mut blocks = crate::paste::markdown_to_blocks(body, crate::paste::Off { file: true, alt: true, ..Default::default() });
-    if let Some(dir) = opts.base { resolve_images(&mut blocks, dir); }
-    let mut w = Writer::new(opts);
-    joined(&w.pieces(&blocks)) == canonical
-}
-
-/// For each new piece, the old one it is (longest common subsequence of
-/// equal texts). The unchanged start and end are matched first, so a
-/// typical edit leaves a small middle; a huge middle is left unmatched.
-fn match_pieces(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
-    let mut out = vec![None; new.len()];
-    let mut a = 0;
-    while a < old.len() && a < new.len() && old[a] == new[a] { out[a] = Some(a); a += 1; }
-    let (mut eo, mut en) = (old.len(), new.len());
-    while eo > a && en > a && old[eo - 1] == new[en - 1] { eo -= 1; en -= 1; out[en] = Some(eo); }
-    let (o, n) = (&old[a..eo], &new[a..en]);
-    if o.is_empty() || n.is_empty() || o.len() * n.len() > 4_000_000 { return out; }
-    // lcs[i][j]: the longest common subsequence of o[i..] and n[j..].
-    let w = n.len() + 1;
-    let mut lcs = vec![0u32; (o.len() + 1) * w];
-    for i in (0..o.len()).rev() {
-        for j in (0..n.len()).rev() {
-            lcs[i * w + j] = if o[i] == n[j] { lcs[(i + 1) * w + j + 1] + 1 } else { lcs[(i + 1) * w + j].max(lcs[i * w + j + 1]) };
-        }
-    }
-    let (mut i, mut j) = (0, 0);
-    while i < o.len() && j < n.len() {
-        if o[i] == n[j] { out[a + j] = Some(a + i); i += 1; j += 1; }
-        else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] { i += 1; }
-        else { j += 1; }
-    }
-    out
-}
-
 fn table(t: &Table, writer: &mut Writer<'_>) -> String {
     let cols = t.rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
     let mut cell = |c: &TableCell| {
@@ -905,7 +682,7 @@ mod tests {
     fn inline_equations_are_not_escaped() {
         let text = "a $X_t + \\alpha*b*$ z\n";
         let mut out = text.to_string();
-        for _ in 0..3 { out = write_file(&parse_file(&out, "t", None), "", None); }
+        for _ in 0..3 { out = to_markdown(&parse_file(&out, "", None)); }
         assert_eq!(out, text);
     }
 
@@ -954,18 +731,14 @@ mod tests {
         );
     }
 
-    /// What the editor writes back reads back the same, front matter and
-    /// relative images included.
     #[test]
-    fn markdown_files_round_trip() {
-        let src = "---\ntitle: x\n---\n\n# Heading\n\nSome **bold**, *italic*, `code` and [a link](https://x.y).\n\n- one\n    - nested\n- two\n\n1. first\n2. second\n\n- [ ] todo\n- [x] done\n\n> quoted\n\n```rust\nfn main() {}\n```\n\n![alt](img/a%20b.png)\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n---\n";
+    fn import_strips_front_matter_and_resolves_relative_images() {
+        let src = "---\ntitle: x\n---\n\n# Heading\n\n![alt](img/a%20b.png)\n";
         let base = Path::new(if cfg!(windows) { "C:/notes" } else { "/notes" });
         let doc = parse_file(src, "page", Some(base));
         assert_eq!(doc.title.text, "page");
-        assert!(doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Image { src, .. } if Path::new(src) == base.join("img").join("a b.png"))));
-        let out = write_file(&doc, front_matter(src).0, Some(base));
-        assert_eq!(out, src);
-        assert_eq!(write_file(&parse_file(&out, "page", Some(base)), front_matter(&out).0, Some(base)), out);
+        assert_eq!(doc.blocks.len(), 2);
+        assert!(matches!(&doc.blocks[1].kind, BlockKind::Image { src, .. } if Path::new(src) == base.join("img/a b.png")));
     }
 
     #[test]
@@ -976,7 +749,7 @@ mod tests {
             Block::text("before\nafter\n\nlast literal <br>"),
             Block::new(BlockKind::Text, code),
         ], ..Default::default() };
-        let contents = write_file(&doc, "", None);
+        let contents = to_markdown(&doc);
         let reopened = parse_file(&contents, "", None);
         assert_eq!(reopened.blocks.len(), doc.blocks.len(), "{contents}");
         for (original, reopened) in doc.blocks.iter().zip(&reopened.blocks) {
@@ -987,11 +760,10 @@ mod tests {
     }
 
     #[test]
-    fn display_math_round_trips() {
-        let src = "---\ntitle: x\n---\n\n$$\nV &= I R \\\\\nQ_c &= 2I - I^2\n$$\n";
-        let base = Path::new(if cfg!(windows) { "C:/notes" } else { "/notes" });
-        let doc = parse_file(src, "page", Some(base));
-        assert_eq!(write_file(&doc, front_matter(src).0, Some(base)), src);
+    fn imports_display_math_after_front_matter() {
+        let doc = parse_file("---\ntitle: x\n---\n\n$$\nV = I R\n$$\n", "page", None);
+        assert!(doc.blocks.iter().any(|block| block.text.runs.iter().any(|run|
+            run.marks.inline.as_ref().and_then(Inline::equation) == Some("V = I R"))));
     }
 
     #[test]
@@ -1001,17 +773,6 @@ mod tests {
         text.push(" after", Marks::default());
         let doc = Document { blocks: vec![Block::new(BlockKind::Text, text)], ..Default::default() };
         assert_eq!(to_markdown(&doc), "before $$\nV = I R\nQ = I^2\n$$ after\n");
-    }
-
-    fn preserved(original: &str, edit: impl FnOnce(&mut Document)) -> String {
-        let base = Path::new(if cfg!(windows) { "C:/notes" } else { "/notes" });
-        let mut doc = parse_file(original, "t", Some(base));
-        edit(&mut doc);
-        let out = write_file_with(&doc, front_matter(original).0, &Options { base: Some(base), original: Some(original), ..Default::default() }).text;
-        // Whatever was kept, the file reads back as the document.
-        let canon = |d: &Document| write_file(d, "", Some(base));
-        assert_eq!(canon(&parse_file(&out, "t", Some(base))), canon(&doc), "{out}");
-        out
     }
 
     #[test]
@@ -1027,7 +788,7 @@ mod tests {
                     Block::new(BlockKind::Text, rich)
                 };
                 let doc = Document { blocks: vec![block], ..Default::default() };
-                let out = write_file(&doc, "", None);
+                let out = to_markdown(&doc);
                 let after = parse_file(&out, "", None);
                 assert_eq!(after.blocks[0].text.text, text, "{out}");
                 assert_eq!(after.blocks.len(), 1, "{out}");
@@ -1037,79 +798,14 @@ mod tests {
     }
 
     #[test]
-    fn literal_paragraph_prefixes_stay_text_after_editing() {
+    fn exports_literal_paragraph_prefixes_as_text() {
         for text in ["# heading", "1. numbered", "2) numbered", "> quote", "- bullet", "+ bullet", "---", "==="] {
             let doc = Document { blocks: vec![Block::text(text)], ..Default::default() };
-            let original = write_file(&doc, "", None);
-            let out = preserved(&original, |d| d.blocks[0].text = RichText::plain(format!("{text} edited")));
+            let out = to_markdown(&doc);
             let after = parse_file(&out, "", None);
             assert_eq!(after.blocks.len(), 1, "{out}");
             assert_eq!(after.blocks[0].kind, BlockKind::Text, "{out}");
-            assert_eq!(after.blocks[0].text.text, format!("{text} edited"), "{out}");
-        }
-    }
-
-    /// Only what changed is rewritten: other blocks keep their own syntax
-    /// and the blank lines around them.
-    #[test]
-    fn saving_keeps_untouched_lines() {
-        let src = "---\na: 1\n---\n* apple\n+ pear\n\n\nTitle\n\nfirst<br>second\n__bold__ text\n\n1. one\n1. two\n\n```\ncode\n```\n";
-        // Nothing changed: byte for byte.
-        assert_eq!(preserved(src, |_| {}), src);
-        // One paragraph edited: only its line changes.
-        let out = preserved(src, |d| {
-            let b = d.blocks.iter_mut().find(|b| b.text.text == "Title").unwrap();
-            b.text = RichText::plain("New title");
-        });
-        assert_eq!(out, src.replace("Title", "New title"));
-        // A block added at the end and one removed in the middle.
-        let out = preserved(src, |d| {
-            d.blocks.retain(|b| b.text.text != "Title");
-            d.blocks.push(Block::text("added"));
-        });
-        assert_eq!(out, "---\na: 1\n---\n* apple\n+ pear\n\nfirst<br>second\n__bold__ text\n\n1. one\n1. two\n\n```\ncode\n```\n\nadded\n");
-        // Moving a block keeps its text.
-        let out = preserved(src, |d| {
-            let i = d.blocks.iter().position(|b| b.text.text == "Title").unwrap();
-            let b = d.blocks.remove(i);
-            d.blocks.insert(0, b);
-        });
-        assert!(out.starts_with("---\na: 1\n---\nTitle\n\n* apple\n+ pear\n"), "{out}");
-        assert!(out.contains("first<br>second\n__bold__ text"));
-        // A list item turned into a paragraph gets its blank line.
-        let out = preserved("- a\n- b\n", |d| d.blocks[1].kind = BlockKind::Text);
-        assert_eq!(out, "- a\n\nb\n");
-        // CRLF files stay CRLF.
-        let crlf = src.replace('\n', "\r\n");
-        assert_eq!(preserved(&crlf, |_| {}), crlf);
-    }
-
-    /// Random files and random edits: the saved file always reads back as
-    /// the edited document (`preserved` checks), and an untouched one is unchanged.
-    #[test]
-    fn random_edits_keep_files_readable() {
-        let parts = ["* star", "- dash", "+ plus", "1. one", "3) three", "- [ ] todo", "- [x] done", "# Head", "Setext\n===", "para <b>html</b>", "__under__ bold",
-            "> quote\n> more", "```\nfence\n\nblank\n```", "---", "| a | b |\n| - | - |\n| 1 | 2 |", "![alt](x.png)", "text\nlazy"];
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
-        let mut rand = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
-        for _ in 0..400 {
-            let mut src = String::new();
-            for _ in 0..1 + rand(8) {
-                src.push_str(parts[rand(parts.len())]);
-                src.push_str(["\n", "\n\n", "\n\n\n"][rand(3)]);
-            }
-            assert_eq!(preserved(&src, |_| {}).trim_end(), src.trim_end(), "untouched");
-            preserved(&src, |d| {
-                for _ in 0..1 + rand(3) {
-                    let n = d.blocks.len();
-                    match rand(4) {
-                        0 if n > 1 => { d.blocks.remove(rand(n)); }
-                        1 => d.blocks.insert(rand(n + 1), Block::text("new")),
-                        2 => { let i = rand(n); if d.blocks[i].kind.has_text() { d.blocks[i].text = RichText::plain("edited"); } }
-                        _ => { let i = rand(n); if d.blocks[i].kind.has_text() && !matches!(d.blocks[i].kind, BlockKind::Code { .. }) && d.blocks[i].children.is_empty() && d.blocks[i].text.text.trim() == d.blocks[i].text.text { d.blocks[i].kind = [BlockKind::Text, BlockKind::Bullet, BlockKind::Ordered { seq: None }][rand(3)].clone(); } }
-                    }
-                }
-            });
+            assert_eq!(after.blocks[0].text.text, text, "{out}");
         }
     }
 
@@ -1127,8 +823,8 @@ mod tests {
         assert_eq!(table(&t, &mut Writer::new(&Options::default())), "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
         // Column alignment reads back from the delimiter row.
         let src = "| a | b | c |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |";
-        let doc = parse_file(src, "t", None);
-        assert_eq!(write_file(&doc, "", None).trim_end(), "| a | b | c |\n| --- | :---: | ---: |\n| 1 | 2 | 3 |");
+        let doc = parse_file(src, "", None);
+        assert_eq!(to_markdown(&doc).trim_end(), "| a | b | c |\n| --- | :---: | ---: |\n| 1 | 2 | 3 |");
     }
 
     /// `![[a.png]]`, as Obsidian and its exports write it: beside the page,

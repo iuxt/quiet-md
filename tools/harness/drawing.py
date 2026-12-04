@@ -46,7 +46,7 @@ def source(name, elements, files=None, *, english=True):
     for part in [".quiet", "Notes", f"Drawings/{note}"]:
         (lib / part).mkdir(parents=True)
     (lib / ".quiet/preferences.json").write_text(json.dumps(dict(theme="craft", appearance="light", english=english, quick_hotkey=False)))
-    (lib / "quiet.json").write_text(json.dumps(dict(version=4, trash=[], notes=[dict(
+    (lib / "quiet.json").write_text(json.dumps(dict(version=5, trash=[], notes=[dict(
         id=note, title="Drawing regression", filename=note + ".xml", parentId=None, options=dict(opened=1))])))
     (lib / f"Notes/{note}.xml").write_text('<title>Drawing regression</title>\n<p>Local drawing</p>\n'
         f'<drawing path="Drawings/{note}/test.excalidraw" width="1200" height="600"/>\n<p>End</p>\n')

@@ -152,20 +152,19 @@ fn cell_text(e: &Entry, c: Col) -> String {
 /// A document's icon: its emoji, or the monochrome page glyph.
 pub(crate) fn entry_icon(e: &Entry) -> AnyElement {
     match &e.icon {
-        _ if e.meta.markdown => crate::search::doc_icon_named("doc-md").mr(px(12.)).into_any_element(),
         Some(em) => div().size(px(24.)).mr(px(12.)).flex_none().flex().items_center().justify_center().text_size(px(18.)).child(em.clone()).into_any_element(),
         None => doc_icon().mr(px(12.)).into_any_element(),
     }
 }
 
 #[derive(Clone)]
-struct HomeRowDrag { id: String, title: String, markdown: bool }
+struct HomeRowDrag { id: String, title: String }
 
 impl Render for HomeRowDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().h(px(32.)).w(px(220.)).px(px(8.)).flex().items_center().gap(px(8.)).rounded(px(ROW_RADIUS))
             .bg(theme::raised(Theme::bg_body())).shadow(theme::shadow_menu())
-            .child(icon(if self.markdown { "doc-md" } else { "doc" }, 16., Theme::icon()))
+            .child(icon("doc", 16., Theme::icon()))
             .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).child(ui_text(self.title.clone())))
     }
 }
@@ -276,7 +275,6 @@ impl Workspace {
                 w.row_menu = Some(RowMenu { id: menu_id.clone(), pos: ev.position, corner: Corner::TopLeft, sub: false, batch: false });
                 cx.notify();
             })));
-        if e.meta.local() { return row; }
         let bounds = self.home.doc_bounds.clone();
         let (id, target) = (e.id.clone(), e.id.clone());
         row.child(canvas(move |b, window, _| {
@@ -284,7 +282,7 @@ impl Workspace {
             if b.intersects(&mask) { bounds.borrow_mut().insert(id.clone(), b.intersect(&mask)); }
         }, |_, _, _, _| {}).absolute().inset_0())
             .when(self.batch.is_none(), |d| d
-                .on_drag(HomeRowDrag { id: e.id.clone(), title: display_title(&e.title), markdown: e.meta.markdown }, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .on_drag(HomeRowDrag { id: e.id.clone(), title: display_title(&e.title) }, |drag, _, _, cx| cx.new(|_| drag.clone()))
                 .drag_over::<HomeRowDrag>(|s, _, _, _| s.bg(Theme::fill_hover_strong()))
                 .on_drop(cx.listener(move |w, drag: &HomeRowDrag, _, cx| w.move_into_document(&drag.id, &target, cx))))
     }
@@ -292,7 +290,7 @@ impl Workspace {
     pub(crate) fn home_row_actions(&self, e: &Entry, cx: &mut Context<Self>) -> Div {
         div().flex_none().flex().items_center()
             .when(self.batch.is_none(), |d| d
-                .when(!e.meta.local(), |d| {
+                .map(|d| {
                     let parent = e.id.clone();
                     d.child(div().id(SharedString::from(format!("row-new-{}", e.id))).size(px(24.)).rounded(px(6.)).flex().items_center().justify_center().cursor_pointer()
                         .hover(|s| s.bg(Theme::fill_hover_strong())).tip(crate::settings::tr("新建子文档", "New child document"), None)
@@ -328,11 +326,9 @@ impl Workspace {
             .child(self.import_button("home-import", None, cx))
             .child(
             crate::ui::header_icon("home-new", "plus")
-                .child(self.home.track("create-home"))
-                .when(self.create_menu.is_some(), |d| d.bg(Theme::fill_hover()))
                 .tip(crate::settings::tr("新建", "New"), Some(crate::shortcuts::hint("workspace::NewDoc", "⌘ + N")))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|w, ev: &ClickEvent, _, cx| { let pos = w.home.anchor("create-home").map_or(ev.position(), |b| point(b.left(), b.bottom() + px(4.))); w.create_menu = if w.create_menu.is_some() { None } else { Some((None, pos)) }; cx.notify(); })).into_any_element()
+                .on_click(cx.listener(|w, _, window, cx| w.create_doc(None, window, cx))).into_any_element()
         );
         // Tabs as segmented items: the current one on a quiet fill, no accent.
         let tab = |id: &'static str, label: &'static str, t: HomeTab| {

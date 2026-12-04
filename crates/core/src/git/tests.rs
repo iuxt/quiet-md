@@ -133,42 +133,25 @@ fn blank_line_changes_are_hidden_and_restored_without_creating_a_commit() {
 }
 
 #[test]
-fn code_blank_lines_stay_visible_and_are_committed_in_both_note_formats() {
+fn code_blank_lines_stay_visible_and_are_committed() {
     let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
     let note = crate::docxml::parse("<title>Code</title><pre lang=\"text\"><code>alpha\nbeta</code></pre>").unwrap();
-    let ids = [store.create_from(&note).unwrap(), store.create_markdown(&note, "").unwrap()];
+    let id = store.create_from(&note).unwrap();
+    let path = format!("Notes/{id}.xml");
     let repo = lib.git(); configure(&repo, &Library::new().0); repo.commit("initial").unwrap();
     for (staged, code) in [(false, "alpha\n\nbeta"), (true, "alpha\n\n\nbeta")] {
-        for (id, ext) in ids.iter().zip(["xml", "md"]) {
-            let mut edited = store.load_for_edit(id, false).unwrap();
-            edited.blocks[0].text.text = code.into();
-            store.save(id, &edited).unwrap();
-            let path = format!("Notes/{id}.{ext}");
-            if staged { store.git_stage(&path, true).unwrap(); }
-            let preview = repo.change_preview(&path).unwrap();
-            let lines = preview.source.map(|s| s.lines().unwrap()).unwrap_or(preview.lines);
-            assert!(lines.iter().any(|line| line.kind == crate::diff::Kind::Added && line.content.is_empty()));
-        }
-        assert_eq!(repo.status().unwrap().visible_changes().filter(|c| c.path.starts_with("Notes/")).count(), 2);
+        let mut edited = store.load_for_edit(&id, false).unwrap();
+        edited.blocks[0].text.text = code.into();
+        store.save(&id, &edited).unwrap();
+        if staged { store.git_stage(&path, true).unwrap(); }
+        let preview = repo.change_preview(&path).unwrap();
+        let lines = preview.source.map(|s| s.lines().unwrap()).unwrap_or(preview.lines);
+        assert!(lines.iter().any(|line| line.kind == crate::diff::Kind::Added && line.content.is_empty()));
+        assert_eq!(repo.status().unwrap().visible_changes().filter(|c| c.path.starts_with("Notes/")).count(), 1);
         let commit = store.git_commit("keep empty code lines").unwrap().unwrap();
-        for id in &ids {
-            assert!(repo.revision(&commit, id).unwrap().contains(code));
-            assert_eq!(store.load(id).unwrap().blocks[0].text.text, code);
-        }
+        assert!(repo.revision(&commit, &id).unwrap().contains(code));
+        assert_eq!(store.load(&id).unwrap().blocks[0].text.text, code);
     }
-}
-
-#[test]
-fn a_leading_markdown_blank_line_that_hides_front_matter_is_visible() {
-    let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
-    let id = store.create_markdown(&doc("Markdown"), "---\ntags: [keep]\n---\n\n").unwrap();
-    let repo = lib.git(); configure(&repo, &Library::new().0); repo.commit("initial").unwrap();
-    let path = store.file_path(&id).unwrap();
-    let updated = format!("\n{}", std::fs::read_to_string(&path).unwrap());
-    std::fs::write(path, &updated).unwrap();
-    assert_eq!(repo.status().unwrap().visible_changes().count(), 1);
-    let commit = store.git_commit("keep leading blank line").unwrap().unwrap();
-    assert_eq!(repo.revision(&commit, &id).unwrap(), updated);
 }
 
 #[test]
@@ -242,9 +225,9 @@ fn xml_source_only_changes_are_hidden_and_restored_on_commit() {
 #[test]
 fn commits_include_substantive_changes_and_restore_only_blank_line_files() {
     let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
-    let clean = store.create_markdown(&doc("Clean"), "").unwrap();
+    let clean = store.create_from(&doc("Clean")).unwrap();
     let mixed = store.create_from(&doc("Mixed")).unwrap();
-    let clean_path = format!("Notes/{clean}.md"); let mixed_path = format!("Notes/{mixed}.xml");
+    let clean_path = format!("Notes/{clean}.xml"); let mixed_path = format!("Notes/{mixed}.xml");
     let clean_file = lib.0.join(&clean_path); let mixed_file = lib.0.join(&mixed_path);
     let repo = lib.git(); configure(&repo, &Library::new().0); repo.commit("initial").unwrap();
     let original = std::fs::read_to_string(&clean_file).unwrap();
@@ -372,21 +355,21 @@ fn commit_and_push_requires_the_resources_referenced_by_staged_notes() {
     let repo = lib.git(); configure(&repo, &server.0);
     let auth = Auth::default();
     let xml = store.create_from(&doc("XML")).unwrap();
-    let md = store.create_markdown(&doc("Markdown"), "").unwrap();
+    let second = store.create_from(&doc("Second note")).unwrap();
     let mut restored = BTreeSet::new();
     store.git_commit_and_push("initial", &auth, &mut restored).unwrap().sync.unwrap();
     let old_head = repo.head_oid();
     let xml_asset = &format!("Files/{xml}/XML attachment.bin");
-    let md_asset = &format!("Files/{md}/Markdown attachment.bin");
+    let second_asset = &format!("Files/{second}/Linked attachment.bin");
     std::fs::create_dir_all(lib.0.join("Files").join(&xml)).unwrap();
-    std::fs::create_dir_all(lib.0.join("Files").join(&md)).unwrap();
+    std::fs::create_dir_all(lib.0.join("Files").join(&second)).unwrap();
     std::fs::write(lib.0.join(xml_asset), b"xml attachment").unwrap();
-    std::fs::write(lib.0.join(md_asset), b"markdown attachment").unwrap();
+    std::fs::write(lib.0.join(second_asset), b"linked attachment").unwrap();
     let xml_doc = crate::docxml::parse(&format!("<title>XML</title><source path=\"{xml_asset}\" name=\"attachment.bin\"/>")).unwrap();
     store.save(&xml, &xml_doc).unwrap();
-    std::fs::write(store.file_path(&md).unwrap(), format!("[attachment](../{}#page=1)\n", md_asset.replace(' ', "%20"))).unwrap();
+    std::fs::write(store.file_path(&second).unwrap(), format!("<title>Linked attachment</title><p><a href=\"{}#page=1\">attachment</a></p>", second_asset.replace(' ', "%20"))).unwrap();
     store.git_stage(&format!("Notes/{xml}.xml"), true).unwrap();
-    store.git_stage(&format!("Notes/{md}.md"), true).unwrap();
+    store.git_stage(&format!("Notes/{second}.xml"), true).unwrap();
     let index = repo.index_tree().unwrap().id();
     let error = store.git_commit_and_push("incomplete", &auth, &mut restored).err().unwrap();
     assert!(error.to_string().contains("Files/"));
@@ -394,31 +377,31 @@ fn commit_and_push_requires_the_resources_referenced_by_staged_notes() {
     assert_eq!(repo.head_oid(), old_head);
     assert_eq!(remote.refname_to_id("refs/heads/main").unwrap(), old_head);
     store.git_stage(xml_asset, true).unwrap();
-    assert!(store.git_commit("still incomplete").unwrap_err().to_string().contains(md_asset));
-    store.git_stage(md_asset, true).unwrap();
+    assert!(store.git_commit("still incomplete").unwrap_err().to_string().contains(second_asset));
+    store.git_stage(second_asset, true).unwrap();
     store.git_commit_and_push("complete", &auth, &mut restored).unwrap().sync.unwrap();
     let clone = Library::new(); LibraryRepo::clone_into(server.0.to_str().unwrap(), &clone.0, &auth).unwrap();
     assert_eq!(std::fs::read(clone.0.join(xml_asset)).unwrap(), b"xml attachment");
-    assert_eq!(std::fs::read(clone.0.join(md_asset)).unwrap(), b"markdown attachment");
+    assert_eq!(std::fs::read(clone.0.join(second_asset)).unwrap(), b"linked attachment");
     let mut cloned = clone.store();
     let version = format!("git:0-{}", repo.head_oid());
-    let historic = cloned.version_copy_document(&md, &version).unwrap();
-    let copy = cloned.create_markdown(&historic, "").unwrap();
+    let historic = cloned.version_copy_document(&second, &version).unwrap();
+    let copy = cloned.create_from(&historic).unwrap();
     let note = cloned.load(&copy).unwrap();
     let source = &note.asset_sources()[0];
-    assert!(source.starts_with(&format!("../Files/{copy}/")) && source.ends_with("#page=1"));
-    assert_eq!(std::fs::read(crate::store::linked_asset_path(&clone.0, source).unwrap()).unwrap(), b"markdown attachment");
-    std::fs::remove_file(lib.0.join(md_asset)).unwrap();
-    store.git_stage(md_asset, true).unwrap();
-    assert!(store.git_commit("delete referenced asset").unwrap_err().to_string().contains(md_asset));
+    assert!(source.starts_with(&format!("Files/{copy}/")) && source.ends_with("#page=1"));
+    assert_eq!(std::fs::read(crate::store::linked_asset_path(&clone.0, source).unwrap()).unwrap(), b"linked attachment");
+    std::fs::remove_file(lib.0.join(second_asset)).unwrap();
+    store.git_stage(second_asset, true).unwrap();
+    assert!(store.git_commit("delete referenced asset").unwrap_err().to_string().contains(second_asset));
 }
 
 #[test]
-fn commits_reject_new_cross_document_asset_references_in_both_formats() {
+fn commits_reject_cross_document_assets_in_inline_files_and_links() {
     let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
     let source = store.create_from(&doc("Source")).unwrap();
     let xml = store.create_from(&doc("XML")).unwrap();
-    let md = store.create_markdown(&doc("Markdown"), "").unwrap();
+    let second = store.create_from(&doc("Second note")).unwrap();
     let asset = format!("Files/{source}/report.pdf");
     std::fs::create_dir_all(lib.0.join("Files").join(&source)).unwrap();
     std::fs::write(lib.0.join(&asset), b"report").unwrap();
@@ -429,8 +412,8 @@ fn commits_reject_new_cross_document_asset_references_in_both_formats() {
     std::fs::write(&xml_path, format!("<title>XML</title><p><source path=\"{asset}\" name=\"report\"/></p>")).unwrap();
     assert!(repo.commit("shared xml asset").unwrap_err().to_string().contains("不属于该文档"));
     std::fs::write(&xml_path, original).unwrap();
-    std::fs::write(store.file_path(&md).unwrap(), format!("[report](../%46iles/{source}/report.pdf)\n")).unwrap();
-    assert!(repo.commit("shared markdown asset").unwrap_err().to_string().contains("不属于该文档"));
+    std::fs::write(store.file_path(&second).unwrap(), format!("<p><a href=\"%46iles/{source}/report.pdf\">report</a></p>")).unwrap();
+    assert!(repo.commit("shared linked asset").unwrap_err().to_string().contains("不属于该文档"));
 
     let head = repo.repo.head().unwrap().peel_to_commit().unwrap();
     let tree = repo.repo.find_tree(repo.working_tree(false).unwrap()).unwrap();
@@ -743,14 +726,14 @@ fn git_refuses_symlinks_and_parent_repositories() {
 }
 
 #[test]
-fn historical_images_and_markdown_titles_are_independent_of_current_files() {
+fn historical_images_and_titles_are_independent_of_current_files() {
     let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
     let mut document = doc("Old title");
     document.blocks = vec![crate::model::Block::new(crate::model::BlockKind::Image { src_kind: "path".into(), src: "Images/image.png".into(),
         width: None, height: None, caption: None, crop: None }, RichText::default())];
     std::fs::create_dir_all(lib.0.join("Images")).unwrap();
     std::fs::write(lib.0.join("Images/image.png"), b"old picture").unwrap();
-    let id = store.create_markdown(&document, "").unwrap();
+    let id = store.create_from(&document).unwrap();
     let repo = lib.git(); configure(&repo, &Library::new().0);
     let commit = repo.commit("old").unwrap().unwrap();
     store.rename(&id, "Current title").unwrap();
@@ -764,15 +747,16 @@ fn historical_images_and_markdown_titles_are_independent_of_current_files() {
     assert!(source.starts_with(".quiet/git-preview/"));
     assert_eq!(std::fs::read(lib.0.join(source)).unwrap(), b"old picture");
     assert_eq!(std::fs::read(lib.0.join("Images/image.png")).unwrap(), b"current picture");
+    store.load_for_edit(&id, false).unwrap();
     let restored = store.restore_version(&id, &version.name).unwrap();
     assert!(restored.asset_sources()[0].starts_with(&format!("Images/{id}/")));
     assert_eq!(std::fs::read(lib.0.join(&restored.asset_sources()[0])).unwrap(), b"old picture");
     assert_eq!(std::fs::read(lib.0.join("Images/image.png")).unwrap(), b"current picture");
     let copy = store.version_copy_document(&id, &version.name).unwrap();
-    let copy = store.create_markdown(&copy, "").unwrap();
+    let copy = store.create_from(&copy).unwrap();
     let source = &store.load(&copy).unwrap().asset_sources()[0];
-    assert!(Path::new(source).starts_with(lib.0.join("Images").join(copy)));
-    assert_eq!(std::fs::read(source).unwrap(), b"old picture");
+    assert!(Path::new(source).starts_with(Path::new("Images").join(copy)));
+    assert_eq!(std::fs::read(lib.0.join(source)).unwrap(), b"old picture");
 }
 
 #[test]
@@ -898,17 +882,17 @@ fn embedded_operations_run_with_an_empty_path() {
 #[test]
 fn virtual_library_adopts_notes_but_keeps_hierarchy_in_manifest() {
     let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
-    let id = store.create_markdown(&doc("Display title"), "").unwrap();
+    let id = store.create_from(&doc("Display title")).unwrap();
     let old = store.file_path(&id).unwrap();
     std::fs::create_dir(lib.0.join("external")).unwrap();
     std::fs::rename(&old, lib.0.join("external").join(old.file_name().unwrap())).unwrap();
-    std::fs::write(lib.0.join("Notes/imported.md"), "# Body\n\nText\n").unwrap();
+    std::fs::write(lib.0.join("Notes/imported.xml"), "<title>imported</title><p>Text</p>").unwrap();
     let entries = store.list();
     let existing = entries.iter().find(|e| e.id == id).unwrap();
     assert_eq!(existing.title, "Display title");
     let imported = entries.iter().find(|e| e.title == "imported").unwrap();
     assert_eq!(store.file_path(&imported.id).unwrap().file_stem().unwrap().to_str().unwrap(), imported.id);
-    assert!(!lib.0.join("Notes/imported.md").exists());
+    assert!(!lib.0.join("Notes/imported.xml").exists());
     assert!(entries.iter().all(|e| e.meta.parent.is_none()));
     assert!(store.load(&id).is_err());
     std::fs::rename(lib.0.join("external").join(old.file_name().unwrap()), old).unwrap();
@@ -985,7 +969,7 @@ fn change_previews_compare_managed_text_and_keep_binary_assets_out() {
     std::fs::write(lib.0.join("Images/image.png"), b"image content").unwrap();
     let binary = repo.change_preview("Images/image.png").unwrap();
     assert!(binary.binary && binary.lines.is_empty());
-    store.create_markdown(&doc("Markdown"), "").unwrap();
+    store.create_from(&doc("Markdown")).unwrap();
     let metadata = repo.change_preview(MANIFEST).unwrap();
     assert!(!metadata.binary && metadata.source.is_none());
     // A permanently removed note is still readable from HEAD and its old metadata.
@@ -1144,24 +1128,17 @@ fn change_previews_report_edits_after_1200_lines_and_blocks() {
     use crate::diff::Kind::{Added, Removed, Same};
     use std::fmt::Write as _;
     let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
-    let markdown_id = store.create_markdown(&doc("Long Markdown"), "").unwrap();
     let xml_id = store.create_from(&doc("Long XML")).unwrap();
-    let markdown = format!("Notes/{markdown_id}.md");
     let xml = format!("Notes/{xml_id}.xml");
-    let mut old_text = String::new();
     let mut old_xml = String::from("<title>Long XML</title>\n");
     for i in 1..=5000 {
-        writeln!(old_text, "Line {i}").unwrap();
         writeln!(old_xml, "<p>Line {i}</p>").unwrap();
     }
-    std::fs::write(lib.0.join(&markdown), &old_text).unwrap();
     std::fs::write(lib.0.join(&xml), &old_xml).unwrap();
     let repo = lib.git(); configure(&repo, &Library::new().0);
     repo.commit("long files").unwrap();
-    let new_text = old_text.replace("Line 2500\n", "Inserted\nLine 2500\n").replace("Line 5000\n", "New final line\n");
     let new_xml = old_xml.replace("<p>Line 2500</p>", "<p>Inserted</p>\n<p>Line 2500</p>")
         .replace("<p>Line 5000</p>", "<p><b>Line 5000</b></p>");
-    std::fs::write(lib.0.join(&markdown), new_text).unwrap();
     std::fs::write(lib.0.join(&xml), new_xml).unwrap();
 
     let positions = |rows: &[crate::diff::DiffChange<String>]| rows.iter().map(|row| (row.kind, row.number)).collect::<Vec<_>>();
@@ -1169,10 +1146,6 @@ fn change_previews_report_edits_after_1200_lines_and_blocks() {
         (Same, 2497), (Same, 2498), (Same, 2499), (Added, 2500), (Same, 2501), (Same, 2502), (Same, 2503),
         (Same, 4998), (Same, 4999), (Same, 5000), (Removed, 5000), (Added, 5001),
     ];
-    let text = repo.change_preview(&markdown).unwrap();
-    assert!(text.source.is_none());
-    assert_eq!(positions(&text.lines), expected);
-    assert_eq!(text.lines.last().unwrap().content, "New final line");
     let xml = repo.change_preview(&xml).unwrap();
     let source = xml.source.unwrap().lines().unwrap();
     let expected = expected.map(|(kind, number)| (kind, number + 1));
@@ -1339,11 +1312,11 @@ fn trash_is_committed_synced_and_restored_with_original_bytes_and_folders() {
     let first = Library::new(); let mut a = first.store(); a.enable_git().unwrap();
     let folder = a.create_from_in(&doc("Folder"), None).unwrap(); let nested = a.create_from_in(&doc("Nested"), Some(&folder)).unwrap();
     let xml = a.create_from_in(&doc("XML"), Some(&nested)).unwrap();
-    let md = uuid::Uuid::new_v4().to_string();
-    let image = crate::store::write_image(&first.0, &md, "test.png", b"keep image").unwrap();
-    let note = crate::markdown::parse_file(&format!("# Markdown\n\n![image](../{image})\n"), "Markdown", Some(&first.0.join(NOTES)));
-    a.create_markdown_with_id(&md, &note, "", Some(&nested), None).unwrap();
-    let bodies: Vec<_> = [(&xml, "xml"), (&md, "md")].into_iter().map(|(id, ext)| (id.clone(), ext, std::fs::read(a.file_path(id).unwrap()).unwrap())).collect();
+    let image_note = uuid::Uuid::new_v4().to_string();
+    let image = crate::store::write_image(&first.0, &image_note, "test.png", b"keep image").unwrap();
+    let note = crate::markdown::parse_file(&format!("# Markdown\n\n![image](../{image})\n"), "Second note", Some(&first.0.join(NOTES)));
+    a.import_document(&image_note, &note, None, Some(&nested)).unwrap();
+    let bodies: Vec<_> = [(&xml, "xml"), (&image_note, "xml")].into_iter().map(|(id, ext)| (id.clone(), ext, std::fs::read(a.file_path(id).unwrap()).unwrap())).collect();
     configure(&first.git(), &server.0); first.git().commit("initial").unwrap(); first.git().push(&Auth::default()).unwrap();
     let second = Library::new(); LibraryRepo::clone_into(server.0.to_str().unwrap(), &second.0, &Auth::default()).unwrap();
     let mut b = second.store();
@@ -1359,9 +1332,9 @@ fn trash_is_committed_synced_and_restored_with_original_bytes_and_folders() {
     }
     assert!(b.git_pull(&Auth::default()).unwrap()); assert!(b.list().is_empty()); assert_eq!(b.list_trash()[0].id, folder);
     assert_eq!(b.load_trash(&xml).unwrap().title.text, "XML");
-    assert_eq!(b.load_trash(&md).unwrap().title.text, "Markdown");
-    assert!(!b.load_trash(&md).unwrap().asset_sources().is_empty());
-    for id in [&xml, &md] {
+    assert_eq!(b.load_trash(&image_note).unwrap().title.text, "Second note");
+    assert!(!b.load_trash(&image_note).unwrap().asset_sources().is_empty());
+    for id in [&xml, &image_note] {
         let versions = b.git_versions(id).unwrap(); assert!(!versions.is_empty());
         for version in versions { assert!(b.version_document(id, &version.name).is_ok()); }
     }
@@ -1417,7 +1390,7 @@ fn clone_and_pull_refuse_unsupported_manifests_and_history_skips_them() {
 }
 
 #[test]
-fn a_v4_worktree_can_commit_on_top_of_pre_v4_git_history() {
+fn a_current_worktree_can_commit_on_top_of_v4_git_history() {
     let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
     let id = store.create_from(&doc("Current format")).unwrap();
     let server = Library::new(); Repository::init_bare(&server.0).unwrap();
@@ -1426,15 +1399,15 @@ fn a_v4_worktree_can_commit_on_top_of_pre_v4_git_history() {
     let head = repo.repo.head().unwrap().peel_to_commit().unwrap();
     let tree = head.tree().unwrap();
     let mut manifest = Manifest::parse(&std::fs::read(lib.0.join(MANIFEST)).unwrap()).unwrap();
-    manifest.version = 3;
+    manifest.version = 4;
     let mut builder = repo.repo.treebuilder(Some(&tree)).unwrap();
     builder.insert(MANIFEST, repo.repo.blob(&serde_json::to_vec_pretty(&manifest).unwrap()).unwrap(), 0o100644).unwrap();
     let previous = repo.repo.find_tree(builder.write().unwrap()).unwrap();
     let author = Signature::now("Test", "test@example.invalid").unwrap();
-    let old = repo.repo.commit(Some("HEAD"), &author, &author, "pre-v4", &previous, &[&head]).unwrap();
+    let old = repo.repo.commit(Some("HEAD"), &author, &author, "v4", &previous, &[&head]).unwrap();
     let mut index = repo.repo.index().unwrap(); index.read_tree(&previous).unwrap(); index.write().unwrap();
 
-    let commit = store.git_commit("publish v4 worktree").unwrap().unwrap();
+    let commit = store.git_commit("publish current worktree").unwrap().unwrap();
     assert!(repo.revision(&old.to_string(), &id).is_err());
     assert!(repo.revision(&commit, &id).unwrap().contains("Current format"));
     repo.push(&Auth::default()).unwrap();

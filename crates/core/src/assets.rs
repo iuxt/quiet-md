@@ -52,22 +52,21 @@ pub fn linked_asset_path(root: &Path, link: &str) -> Option<PathBuf> {
 }
 
 impl Store {
-    pub fn copy_pasted_assets(root: &Path, id: &str, blocks: &mut [Block], markdown: bool) -> Result<()> {
-        AssetCopies::new(root, id, true).visit(blocks, markdown)?;
+    pub fn copy_pasted_assets(root: &Path, id: &str, blocks: &mut [Block]) -> Result<()> {
+        AssetCopies::new(root, id, true).visit(blocks)?;
         Ok(())
     }
 
     pub(super) fn with_owned_assets<'a>(&self, id: &str, doc: &'a Document) -> Result<Cow<'a, Document>> {
-        if self.index.get(id).is_some_and(super::Meta::local) { return Ok(Cow::Borrowed(doc)); }
-        normalize_assets(&self.root, id, doc, self.is_markdown(id), false)
+        normalize_assets(&self.root, id, doc, false)
     }
 }
 
-pub(super) fn normalize_assets<'a>(root: &Path, id: &str, doc: &'a Document, markdown: bool, strict: bool) -> Result<Cow<'a, Document>> {
-    normalize_assets_at(root, id, doc, markdown, strict, None)
+pub(super) fn normalize_assets<'a>(root: &Path, id: &str, doc: &'a Document, strict: bool) -> Result<Cow<'a, Document>> {
+    normalize_assets_at(root, id, doc, strict, None)
 }
 
-pub(super) fn normalize_assets_at<'a>(root: &Path, id: &str, doc: &'a Document, markdown: bool, strict: bool, source_dir: Option<&Path>) -> Result<Cow<'a, Document>> {
+pub(super) fn normalize_assets_at<'a>(root: &Path, id: &str, doc: &'a Document, strict: bool, source_dir: Option<&Path>) -> Result<Cow<'a, Document>> {
     let mut copies = AssetCopies::new(root, id, strict);
     copies.source_dir = source_dir;
     let needs_rewrite = |directory, src: &str| !src.is_empty() && !copies.owns(directory, src);
@@ -87,8 +86,8 @@ pub(super) fn normalize_assets_at<'a>(root: &Path, id: &str, doc: &'a Document, 
     });
     if !needed { return Ok(Cow::Borrowed(doc)); }
     let mut normalized = doc.clone();
-    let mut changed = copies.visit(&mut normalized.blocks, markdown)?;
-    changed |= copies.visit_text(&mut normalized.title, markdown)?;
+    let mut changed = copies.visit(&mut normalized.blocks)?;
+    changed |= copies.visit_text(&mut normalized.title)?;
     if let Some(cover) = &mut normalized.cover && let Some(path) = copies.copy(IMAGE, &cover.src, false)? {
         cover.src = path;
         changed = true;
@@ -113,7 +112,7 @@ impl<'a> AssetCopies<'a> {
         owned_asset_path(src, dir, self.id) && crate::git::safe_path(self.root, src).is_ok()
     }
 
-    fn visit(&mut self, blocks: &mut [Block], markdown: bool) -> Result<bool> {
+    fn visit(&mut self, blocks: &mut [Block]) -> Result<bool> {
         let mut changed = false;
         for block in blocks {
             match &mut block.kind {
@@ -127,16 +126,16 @@ impl<'a> AssetCopies<'a> {
                     changed |= self.rewrite(DRAWING, &mut drawing.source, self.strict)?;
                     changed |= self.rewrite(IMAGE, &mut drawing.preview, false)?;
                 }
-                BlockKind::Table(table) => for cell in table.rows.iter_mut().flatten() { changed |= self.visit(&mut cell.blocks, markdown)?; },
+                BlockKind::Table(table) => for cell in table.rows.iter_mut().flatten() { changed |= self.visit(&mut cell.blocks)?; },
                 _ => {}
             }
-            changed |= self.visit_text(&mut block.text, markdown)?;
-            changed |= self.visit(&mut block.children, markdown)?;
+            changed |= self.visit_text(&mut block.text)?;
+            changed |= self.visit(&mut block.children)?;
         }
         Ok(changed)
     }
 
-    fn visit_text(&mut self, text: &mut RichText, markdown: bool) -> Result<bool> {
+    fn visit_text(&mut self, text: &mut RichText) -> Result<bool> {
         let mut changed = false;
         for run in &mut text.runs {
             if let Some(inline) = &mut run.marks.inline
@@ -154,8 +153,7 @@ impl<'a> AssetCopies<'a> {
                     .or_else(|| relative_asset_path(&decoded)).unwrap_or(decoded);
                 let path = self.copy(directory, &asset, false)?.unwrap_or(asset);
                 if owned_asset_path(&path, directory, self.id) {
-                    let portable = if markdown { super::relative(NOTES, &path) } else { path };
-                    let updated = format!("{}{}", crate::markdown::asset_link_target(&portable), &link[target.len()..]);
+                    let updated = format!("{}{}", crate::markdown::asset_link_target(&path), &link[target.len()..]);
                     if updated != *link { *link = updated; changed = true; }
                 }
             }

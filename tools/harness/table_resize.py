@@ -20,7 +20,7 @@ source = work / "source"
 doc_id = "aaaaaaaa-0000-0000-0000-000000000001"
 (source / ".quiet").mkdir()
 (source / "quiet.json").write_text(json.dumps({
-    "version": 4, "trash": [],
+    "version": 5, "trash": [],
     "notes": [{"id": doc_id, "title": "Table resize regression", "filename": f"{doc_id}.xml", "createdAt": "1970-01-01T00:00:01Z", "updatedAt": "1970-01-01T00:00:01Z"}],
 }))
 (source / ".quiet/preferences.json").write_text(json.dumps({

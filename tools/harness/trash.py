@@ -14,7 +14,7 @@ source = work / "source"
 folder = "11111111-1111-4111-8111-111111111111"
 nested = "22222222-2222-4222-8222-222222222222"
 xml = "33333333-3333-4333-8333-333333333333"
-md = "44444444-4444-4444-8444-444444444444"
+second = "44444444-4444-4444-8444-444444444444"
 (source / ".quiet/preferences.json").write_text(json.dumps({
     "appearance": "light", "english": True, "quick_hotkey": False,
 }))
@@ -24,16 +24,16 @@ def deleted(id, title, parent=None, filename=None, root=None):
 
 trash = [deleted(folder, "Deleted parent"), deleted(nested, "Nested", folder, root=folder),
          deleted(xml, "Deleted XML", nested, xml + ".xml", folder),
-         deleted(md, "Deleted Markdown", nested, md + ".md", folder)]
-(source / "quiet.json").write_text(json.dumps(dict(version=4, notes=[], trash=trash)))
+         deleted(second, "Deleted second note", nested, second + ".xml", folder)]
+(source / "quiet.json").write_text(json.dumps(dict(version=5, notes=[], trash=trash)))
 xml_body = "<title>Old stored title</title>\n<p>Current deleted document.</p>\n"
-md_body = "# Markdown in Trash\n\nCurrent Markdown body.\n"
+second_body = "<title>Second note in Trash</title>\n<p>Current second body.</p>\n"
 (source / "Notes" / f"{xml}.xml").write_text(xml_body)
-(source / "Notes" / f"{md}.md").write_text(md_body)
+(source / "Notes" / f"{second}.xml").write_text(second_body)
 for id, title in [(folder, "Deleted parent"), (nested, "Nested")]:
     (source / "Notes" / f"{id}.xml").write_text(f"<title>{title}</title>\n<p>Read-only parent body.</p>\n")
 old_xml = "<title>Earlier title</title>\n<p>Earlier XML body.</p>\n"
-for id, ext, old in [(xml, "xml", old_xml), (md, "md", "# Earlier Markdown\n\nEarlier Markdown body.\n")]:
+for id, ext, old in [(xml, "xml", old_xml), (second, "xml", "<title>Earlier second note</title>\n<p>Earlier second body.</p>\n")]:
     history = source / ".quiet/history-trash" / id
     history.mkdir(parents=True)
     (history / f"1794700000000-aaaaaaaa.{ext}").write_text(old)
@@ -71,9 +71,9 @@ click 420 315
 wait 300
 click 420 351
 wait 300
-shot readonly-markdown
+shot readonly-second-note
 key e
-type SHOULD_NOT_WRITE_MARKDOWN
+type SHOULD_NOT_WRITE_SECOND_NOTE
 click 1150 24
 wait 250
 click 735 485
@@ -91,17 +91,17 @@ lib = run / "lib"
 manifest = json.loads((lib / "quiet.json").read_text())
 assert {t["id"] for t in manifest["trash"]} == {folder, nested, xml}, manifest
 assert (lib / "Notes" / f"{xml}.xml").read_text() == xml_body, "Viewing Trash must not write the original"
-copies = [n for n in manifest["notes"] if n["id"] != md]
+copies = [n for n in manifest["notes"] if n["id"] != second]
 assert len(copies) == 1 and "Before deletion" in copies[0]["title"], copies
 copy_body = (lib / "Notes" / copies[0]["filename"]).read_text()
 assert "Earlier XML body." in copy_body and "Current deleted document." not in copy_body, copy_body
-restored = (lib / "Notes" / f"{md}.md").read_text().replace("\\_", "_")
+restored = (lib / "Notes" / f"{second}.xml").read_text()
 assert "RESTORED_EDIT" in restored and "SHOULD_NOT_WRITE" not in restored, restored
 for path in lib.rglob("*.xml"):
     assert "SHOULD_NOT_WRITE" not in path.read_text(), path
 for path in (source / ".quiet/history-trash" / xml).iterdir():
     assert (lib / ".quiet/history-trash" / xml / path.name).read_bytes() == path.read_bytes()
-assert (lib / ".quiet/history" / md / "1794700000000-aaaaaaaa.md").read_text().startswith("# Earlier Markdown")
+assert (lib / ".quiet/history" / second / "1794700000000-aaaaaaaa.xml").read_text().startswith("<title>Earlier second note</title>")
 assert "panicked" not in (run / "log").read_text()
 
 keep = "55555555-5555-4555-8555-555555555555"
@@ -109,8 +109,8 @@ keep_body = "<title>Keep in Trash</title>\n<p>Cancel permanent deletion.</p>\n"
 (source / "Notes" / f"{keep}.xml").write_text(keep_body)
 kept = deleted(keep, "Keep in Trash")
 kept["deletedAt"] = "2026-11-15T03:33:20Z"
-(source / "quiet.json").write_text(json.dumps(dict(version=4, notes=[], trash=[*trash, kept])))
-for id in [folder, nested, xml, md, keep]:
+(source / "quiet.json").write_text(json.dumps(dict(version=5, notes=[], trash=[*trash, kept])))
+for id in [folder, nested, xml, second, keep]:
     for directory in ["Images", "Files", "Drawings"]:
         owned = source / directory / id
         owned.mkdir(parents=True)

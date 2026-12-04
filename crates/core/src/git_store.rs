@@ -84,7 +84,7 @@ impl Store {
         let repo = crate::git::LibraryRepo::open(&self.root)?;
         let text = repo.revision(commit, id)?;
         let mut doc = self.parse_doc(id, &text)?;
-        if !self.is_markdown(id) && text.contains("href=") {
+        if text.contains("href=") {
             let paths = repo.revision_paths(commit)?;
             let dir = paths.get(id).map(|p| parent_rel(p)).unwrap_or("");
             let by_path: HashMap<_, _> = paths.iter().map(|(id, path)| (path.as_str(), id.as_str())).collect();

@@ -194,7 +194,7 @@ impl Workspace {
         self.entries = self.store.list(); self.sort();
         if !self.unsaved && let Some(id) = self.current.clone() {
             if let Some(entry) = self.entries.iter().find(|e| e.id == id) {
-                if !entry.meta.local() && restored.is_none_or(|paths| paths.contains(&entry.meta.rel)) && let Some(editor) = &self.editor {
+                if restored.is_none_or(|paths| paths.contains(&entry.meta.rel)) && let Some(editor) = &self.editor {
                     let title = &editor.read(cx).core.doc.title.text;
                     if let Ok((doc, title)) = self.store.resume_for_edit(&id, baselines.get(&id), title) {
                         editor.update(cx, |e, cx| {

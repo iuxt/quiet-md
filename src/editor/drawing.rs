@@ -68,7 +68,7 @@ enum Target {
 
 impl Target {
     fn valid(&self, ed: &Editor) -> bool {
-        !ed.read_only && !ed.markdown && match self {
+        !ed.read_only && match self {
             Self::Insert { generation, selection } => *generation == ed.core.generation && *selection == ed.core.sel,
             Self::Edit(id, was, _) => matches!(ed.core.block(*id).map(|b| &b.kind), Some(BlockKind::Drawing(now)) if now == was),
         }
@@ -77,13 +77,13 @@ impl Target {
 
 impl Editor {
     pub(super) fn new_drawing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only || self.markdown { return; }
+        if self.read_only { return; }
         let target = Target::Insert { generation: self.core.generation, selection: self.core.sel };
         self.show_drawing(target, DrawingScene::new(), window, cx);
     }
 
     fn edit_drawing(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only || self.markdown { return; }
+        if self.read_only { return; }
         let Some(BlockKind::Drawing(d)) = self.core.block(id).map(|b| &b.kind) else { return };
         let drawing = d.clone();
         let (root, source) = (Store::root_dir(), d.source.clone());
@@ -135,8 +135,8 @@ impl Editor {
                     2 => ed.edit_drawing(id, window, cx),
                     _ => {}
                 }))
-                .when(!self.markdown, |d| d.child(div().flex().items_center().gap(px(5.)).pt(px(4.)).text_size(px(12.)).text_color(Theme::text_caption())
-                    .child(ui::icon("pen-line", 13., Theme::text_caption())).child(tr("编辑画板", "Edit drawing")))))
+                .child(div().flex().items_center().gap(px(5.)).pt(px(4.)).text_size(px(12.)).text_color(Theme::text_caption())
+                    .child(ui::icon("pen-line", 13., Theme::text_caption())).child(tr("编辑画板", "Edit drawing"))))
             .into_any_element()
     }
 }

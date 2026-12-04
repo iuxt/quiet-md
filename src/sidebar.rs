@@ -213,17 +213,6 @@ impl Workspace {
         if !self.folded[1] {
             list = list.child(self.render_folder_rows(window, cx));
         }
-        // 本机文件: Markdown files edited where they are, outside the library.
-        let local = self.local_entries();
-        if !local.is_empty() {
-            list = list.child(div().h(px(GROUP_GAP - SECTION_TOP))).child(self.section(2, crate::settings::tr("本机文件", "Files on this computer"), cx));
-            if !self.folded[2] {
-                for e in local {
-                    list = list.child(self.doc_row(e, "local", 0, cx));
-                }
-            }
-        }
-
         // The 批量操作 toolbar keeps the footer glyphs: bare on the sidebar, a rounded fill on hover.
         let footer_btn = |id: &'static str, name: &'static str, tip: &'static str, enabled: bool, on: bool| {
             let group = SharedString::from(format!("{id}-slot"));
@@ -375,7 +364,6 @@ impl Workspace {
                 .hover(|s| s.bg(Theme::sidebar_hover()))
                 .child(icon(name, 16., Theme::icon()))
         };
-        let create_open = self.create_menu.is_some();
         let row = div().h(px(SECTION_H)).pl(px(4.)).pt(px(SECTION_TOP)).flex().items_center().group(group.clone());
         if let (1, Some(sel)) = (idx, self.batch.as_ref()) {
             let n = sel.len();
@@ -408,9 +396,9 @@ impl Workspace {
                             cx.notify();
                         })),
                 )
-                .child(trigger("section-add", "plus").ml(px(2.)).mr(px(4.)).child(self.home.track("create-sidebar")).when(create_open, |d| d.bg(Theme::sidebar_selected())).tip(crate::settings::tr("新建", "New"), None)
+                .child(trigger("section-add", "plus").ml(px(2.)).mr(px(4.)).tip(crate::settings::tr("新建", "New"), None)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|w, ev: &ClickEvent, _, cx| { let pos = w.home.anchor("create-sidebar").map_or(ev.position(), |b| point(b.left(), b.bottom() + px(4.))); w.create_menu = if w.create_menu.is_some() { None } else { Some((None, pos)) }; cx.notify(); })));
+                    .on_click(cx.listener(|w, _, window, cx| w.create_doc(None, window, cx))));
         }
         row.child(
             div()
@@ -445,9 +433,9 @@ impl Workspace {
                 w.row_menu = None;
                 cx.notify();
             })))
-            .child(trigger("section-add", "plus").ml(px(2.)).mr(px(4.)).child(self.home.track("create-sidebar")).when(create_open, |d| d.bg(Theme::sidebar_selected())).tip(crate::settings::tr("新建", "New"), None)
+            .child(trigger("section-add", "plus").ml(px(2.)).mr(px(4.)).tip(crate::settings::tr("新建", "New"), None)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|w, ev: &ClickEvent, _, cx| { let pos = w.home.anchor("create-sidebar").map_or(ev.position(), |b| point(b.left(), b.bottom() + px(4.))); w.create_menu = if w.create_menu.is_some() { None } else { Some((None, pos)) }; cx.notify(); })))
+                .on_click(cx.listener(|w, _, window, cx| w.create_doc(None, window, cx))))
         })
     }
 
@@ -533,12 +521,6 @@ impl Workspace {
                     if in_lib { w.arm_folder_drag(&id, ev.position, cx); }
                 }),
             )
-            // A 本机文件 row opens on click, and can be carried up into the tree to import it.
-            .when(key == "local", |d| {
-                let (open, drag) = (e.id.clone(), crate::sidebar_drop::LocalRowDrag { id: e.id.clone(), title: crate::settings::display_title(&e.title) });
-                d.on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| w.open_from_click(&open, ev.modifiers(), window, cx)))
-                    .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
-            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
@@ -704,8 +686,8 @@ impl Workspace {
                 let scale = if key == "doc" { self.folder_drag.pop(&e.id) } else { 1. };
                 div().size(px(20.)).flex_none().flex().items_center().justify_center()
                     .map(|d| match &e.icon {
-                        Some(em) if !e.meta.markdown => d.text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).child(em.clone()),
-                        _ => d.child(icon(if e.meta.markdown { "doc-md" } else { "doc" }, ROW_ICON, Theme::icon())
+                        Some(em) => d.text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).child(em.clone()),
+                        _ => d.child(icon("doc", ROW_ICON, Theme::icon())
                             .with_transformation(Transformation::scale(size(scale, scale)))),
                     })
             })
@@ -716,7 +698,6 @@ impl Workspace {
 
     pub(crate) fn render_row_menu(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(m) = self.row_menu.clone() else { return vec![] };
-        if !m.batch && self.entries.iter().any(|e| e.id == m.id && e.meta.local()) { return self.local_row_menu(m, cx); }
         let Some((pinned, starred)) = self.entries.iter().find(|e| e.id == m.id).map(|e| (e.meta.pinned, e.meta.starred > 0)) else { return vec![] };
         // The context menu: rows on the quiet hover fill.
         let item_c = |id: &'static str, ic: &'static str, label: &'static str, color: Hsla, icon_color: Hsla| {
@@ -804,7 +785,7 @@ impl Workspace {
             .child(
                 item("rm-new-child", "plus", crate::settings::tr("新建子文档", "New child document"))
                     .on_hover(set_sub(false))
-                    .on_click(cx.listener(move |w, ev: &ClickEvent, _, cx| w.show_child_create_menu(child.clone(), ev.position(), cx))),
+                    .on_click(cx.listener(move |w, _, window, cx| w.new_child(&child, window, cx))),
             )
             .child(
                 item("rm-copy", "copy", crate::settings::text("创建副本"))

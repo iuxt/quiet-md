@@ -41,7 +41,7 @@ notes.append({"id": id, "title": "Notes", "filename": f"{id}.xml",
               "createdAt": stamp(t + n), "updatedAt": stamp(t + n), "options": {"root_order": n}})
 os.makedirs(os.path.join(out, '.quiet'), exist_ok=True)
 with open(os.path.join(out, 'quiet.json'), 'w') as f:
-    json.dump({"version": 4, "notes": notes, "trash": []}, f, indent=2)
+    json.dump({"version": 5, "notes": notes, "trash": []}, f, indent=2)
 with open(os.path.join(out, '.quiet', 'preferences.json'), 'w') as f:
     f.write('{"english":true,"theme":"craft"}\n')
 print(f'{n} photos of {w}x{h} in {out}')

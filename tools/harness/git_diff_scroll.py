@@ -25,16 +25,16 @@ body = "<title>Git regression</title>\n" + "\n".join(
 ) + "\n"
 (source / note).write_text(body)
 metadata = json.loads((source / "quiet.json").read_text())
-md = dict(metadata["notes"][0])
-md.update(id="bbbbbbbb-0000-4000-8000-000000000002", filename="bbbbbbbb-0000-4000-8000-000000000002.md", title="Long Markdown")
-metadata["notes"].append(md)
+second = dict(metadata["notes"][0])
+second.update(id="bbbbbbbb-0000-4000-8000-000000000002", filename="bbbbbbbb-0000-4000-8000-000000000002.xml", title="Long document")
+metadata["notes"].append(second)
 (source / "quiet.json").write_text(json.dumps(metadata))
-markdown = Path("Notes") / md["filename"]
-md_body = "# Long Markdown\n\n" + "\n".join(
-    f"Line {i:04d}: " + ("Long wrapped paragraph with 中文内容 and punctuation. " * 12 if i % 7 == 0 else "Changed text.")
+second_note = Path("Notes") / second["filename"]
+second_body = "<title>Long document</title>\n" + "\n".join(
+    f"<p>Line {i:04d}: " + ("Long wrapped paragraph with 中文内容 and punctuation. " * 12 if i % 7 == 0 else "Changed text.") + "</p>"
     for i in range(1250)
 ) + "\n"
-(source / markdown).write_text(md_body)
+(source / second_note).write_text(second_body)
 script = work / "scroll.txt"
 script.write_text("""resize 1280 860
 wait 1400
@@ -89,7 +89,7 @@ else:
     runs = [target]
 for run in runs:
     assert (run / "lib" / note).read_text() == body, "Diff must remain read-only"
-    assert (run / "lib" / markdown).read_text() == md_body, "Markdown diff must remain read-only"
+    assert (run / "lib" / second_note).read_text() == second_body, "Added document diff must remain read-only"
     for mode in ("text", "source"):
         assert (run / f"{mode}-top.png").read_bytes() != (run / f"{mode}-scrolled.png").read_bytes(), "Scroll must move the content"
     for path in (".git/index", ".git/refs/heads/main"):

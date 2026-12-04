@@ -20,7 +20,7 @@ body = "<title>Git regression</title>\n<p>Keep this body.</p>\n"
 (source / "Notes").mkdir()
 (source / f"Notes/{doc_id}.xml").write_text(body)
 (source / "quiet.json").write_text(json.dumps({
-    "version": 4, "trash": [],
+    "version": 5, "trash": [],
     "notes": [{"id": doc_id, "title": "Git regression", "filename": f"{doc_id}.xml", "createdAt": "1970-01-01T00:00:01Z", "updatedAt": "1970-01-01T00:00:01Z"}],
 }))
 (source / ".quiet/preferences.json").write_text(json.dumps({
@@ -60,10 +60,12 @@ shot configured
 key escape
 wait 300
 click 110 98
-wait 700
+wait 1500
 click 390 828
+wait 200
 key cmd-a
 type First UI commit
+wait 250
 click 400 872
 wait 1500
 shot committed
@@ -77,7 +79,7 @@ wait 300
 click 1104 24
 wait 300
 shot article-menu
-click 1070 410
+click 1070 475
 wait 700
 shot git-history
 type SHOULD_NOT_WRITE
@@ -92,7 +94,7 @@ subprocess.run([sys.executable, str(here / "run.py"), str(script), str(source), 
                check=True, timeout=60, env=dict(os.environ, FDL_NOBLINK="1"))
 lib = run / "lib"
 metadata = json.loads((lib / "quiet.json").read_text())
-assert metadata["version"] == 2 and len(metadata["notes"]) == 1, metadata
+assert metadata["version"] == 5 and len(metadata["notes"]) == 1, metadata
 assert metadata["notes"][0]["filename"] == f"{doc_id}.xml"
 assert metadata["notes"][0]["title"] == "Git regression"
 assert (lib / f"Notes/{doc_id}.xml").read_text() == body

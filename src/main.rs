@@ -46,7 +46,6 @@ mod native_header;
 mod printing;
 mod search;
 mod sidebar;
-mod local_files;
 mod sidebar_drag;
 mod sidebar_drop;
 mod file_drop;
@@ -134,7 +133,7 @@ pub(crate) fn open_main_window(scripted: bool, at: Option<Bounds<Pixels>>, cx: &
 /// existing one, after first launch's pages for a new one). The main view
 /// opens in a new window, or takes over `into` — first launch's own window,
 /// so the pages give way to the notes without a second window.
-pub(crate) fn start(scripted: bool, into: Option<&mut Window>, incoming: local_files::Incoming, cx: &mut App) -> Option<Entity<app::Workspace>> {
+pub(crate) fn start(scripted: bool, into: Option<&mut Window>, cx: &mut App) -> Option<Entity<app::Workspace>> {
     shortcuts::init(cx);
     match shared_store::SharedStore::open() {
         Ok(s) => cx.set_global(s),
@@ -145,7 +144,6 @@ pub(crate) fn start(scripted: bool, into: Option<&mut Window>, incoming: local_f
     app::set_menus(cx);
     let took = into.map(|window| window.replace_root(cx, app::Workspace::new));
     if took.is_none() { open_main_window(scripted, None, cx); }
-    incoming.deliver(cx);
     took
 }
 
@@ -160,10 +158,6 @@ fn main() {
     // A new library is set up after first launch's pages pick where it goes.
     let onboard = onboarding::wanted(&root, scripted);
     let app = Application::new().with_assets(assets::Assets);
-    // Markdown files opened from the Finder or the command line are edited in place.
-    let incoming = local_files::Incoming::from_args();
-    let urls = incoming.clone();
-    app.on_open_urls(move |u| urls.push_urls(u));
     // macOS keeps running after the last window closes (quick notes stay
     // available); clicking the Dock icon then brings the main window back.
     app.on_reopen(|cx| if cx.windows().is_empty() && !onboarding::pending() { open_main_window(false, None, cx); });
@@ -183,7 +177,7 @@ fn main() {
         settings::sync_dark(cx);
         themes::load(&settings::prefs().theme_id(), false, || cx.text_system().all_font_names());
         let quick_enabled = !scripted;
-        if onboard { onboarding::open(scripted, incoming, cx); } else { start(scripted, None, incoming, cx); }
+        if onboard { onboarding::open(scripted, cx); } else { start(scripted, None, cx); }
         cx.on_window_closed(move |cx| {
             // Closing first launch's window before it finished quits: there is no library yet.
             if (!quick_enabled || !cfg!(target_os = "macos") || onboarding::pending()) && cx.windows().is_empty() {

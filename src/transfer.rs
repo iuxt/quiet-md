@@ -38,7 +38,7 @@ enum Imported { Empty, TooMany(usize), Done { top: Option<String>, failed: usize
 struct ImportedFiles { last: Option<String>, failed: bool, changes: Vec<crate::store::FileDelta> }
 
 /// A folder to import: its documents and the sub-folders that hold some.
-pub(crate) struct Scanned { pub(crate) name: String, dir: PathBuf, dirs: Vec<Scanned>, docs: Vec<PathBuf>, pub(crate) files: usize }
+pub(crate) struct Scanned { name: String, dir: PathBuf, dirs: Vec<Scanned>, docs: Vec<PathBuf>, pub(crate) files: usize }
 
 /// Markdown and DocxXML files under `dir`, by name; hidden folders,
 /// dependency folders and symlinks are skipped.
@@ -56,7 +56,7 @@ pub(crate) fn scan_folder(dir: &Path, depth: usize) -> Option<Scanned> {
         if ft.is_dir() {
             if matches!(n.as_str(), "node_modules" | "target") { continue; }
             if let Some(sub) = scan_folder(&p, depth + 1).filter(|s| s.files > 0) { t.files += sub.files; t.dirs.push(sub); }
-        } else if crate::local_files::is_markdown_path(&p) || p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml")) {
+        } else if is_markdown_path(&p) || p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml")) {
             if crate::markdown::is_drawing_file(&p) { continue; }
             t.docs.push(p);
             t.files += 1;
@@ -66,7 +66,11 @@ pub(crate) fn scan_folder(dir: &Path, depth: usize) -> Option<Scanned> {
     Some(t)
 }
 
-/// A Markdown file as a new Markdown document inside `parent`; `root`: the
+pub(crate) fn is_markdown_path(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ["md", "markdown", "mdown"].iter().any(|known| ext.eq_ignore_ascii_case(known)))
+}
+
+/// A Markdown file imported as DocxXML inside `parent`; `root`: the
 /// folder being imported, where `![[picture.png]]` embeds are also looked up.
 pub(crate) fn import_markdown(store: &mut crate::store::Store, path: &Path, root: Option<&Path>, parent: Option<&str>) -> anyhow::Result<String> {
     let bytes = crate::store::read_bounded(path, IMPORT_FILE_LIMIT)?;
@@ -95,7 +99,7 @@ pub(crate) fn import_markdown(store: &mut crate::store::Store, path: &Path, root
     localize(&mut doc.blocks, &mut import);
     if let Some(dir) = path.parent() { crate::markdown::wiki_assets(&mut doc.blocks, dir, root, import); }
     if doc.blocks.is_empty() { doc.blocks.push(Block::text("")); }
-    store.create_markdown_with_id(&id, &doc, crate::markdown::front_matter(text).0, parent, path.parent())?;
+    store.import_document(&id, &doc, path.parent(), parent)?;
     Ok(id)
 }
 
@@ -113,7 +117,7 @@ fn tree(store: &mut crate::store::Store, t: &Scanned, root: &Path, parent: Optio
     };
     for sub in &t.dirs { tree(store, sub, root, Some(&id), failed); }
     for p in &t.docs {
-        let made = if crate::local_files::is_markdown_path(p) { import_markdown(store, p, Some(root), Some(&id)) } else { store.import_into(p, Some(&id)) };
+        let made = if is_markdown_path(p) { import_markdown(store, p, Some(root), Some(&id)) } else { store.import_into(p, Some(&id)) };
         if made.is_err() { *failed += 1; }
     }
     Some(id)
@@ -140,7 +144,7 @@ fn write_markdown_export(root: &Path, doc: &Document, subs: &[String], path: &Pa
     use crate::{editor::drawing_scene, store};
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("doc");
     let assets = format!("{stem}.assets");
-    let out = crate::markdown::export(doc, &crate::markdown::Options { library_root: Some(root), sub_pages: subs, assets: all.then_some(assets.as_str()), ..Default::default() });
+    let out = crate::markdown::export(doc, &crate::markdown::Options { library_root: Some(root), sub_pages: subs, assets: all.then_some(assets.as_str()) });
     let dir = path.parent().unwrap_or(Path::new(""));
     std::fs::write(path, &out.text)?;
     let mut missing = out.missing;
@@ -449,7 +453,7 @@ impl Workspace {
                         }
                         None => Err(anyhow::anyhow!("导入失败")),
                     },
-                    _ if crate::local_files::is_markdown_path(p) => import_markdown(&mut writer, p, None, parent.as_deref()),
+                    _ if is_markdown_path(p) => import_markdown(&mut writer, p, None, parent.as_deref()),
                     e if MARKDOWN_EXTS.contains(&e) => markdown_document(p).map_err(anyhow::Error::from).and_then(|doc| writer.create_from_in(&doc, parent.as_deref())),
                     "xml" => writer.import_into(p, parent.as_deref()),
                     _ => Err(anyhow::anyhow!("文件格式不支持")),
@@ -791,8 +795,7 @@ mod tests {
         std::fs::write(vault.join("Note.md"), "Intro\n\n![[Excalidraw/Sketch]]\n\n![Other](Excalidraw/Export.excalidraw)\n").unwrap();
         let root = tmp.path().join("library");
         let mut store = Store::open_at(root.clone()).unwrap();
-        assert!(store.open_local(&drawing).is_err());
-        assert!(store.open_local(&drawings.join("Export.excalidraw")).is_err());
+        assert!(super::import_markdown(&mut store, &drawing, Some(&vault), None).is_err());
         let tree = super::scan_folder(&vault, 0).unwrap();
         assert_eq!(tree.files, 1);
         let mut failed = 0;
@@ -810,7 +813,7 @@ mod tests {
         }).collect();
         assert_eq!(embedded.len(), 2);
         for drawing in embedded {
-            assert!(std::path::Path::new(&drawing.source).starts_with(root.join("Drawings")));
+            assert!(std::path::Path::new(&drawing.source).starts_with(std::path::Path::new("Drawings").join(&note.id)));
             assert!(!crate::editor::drawing_scene::preview_png(&root, drawing).unwrap().is_empty());
         }
         assert_eq!(std::fs::read_to_string(&drawing).unwrap(), obsidian);
@@ -863,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn an_opened_markdown_copy_owns_its_local_pictures() {
+    fn imported_markdown_becomes_docxxml_and_owns_its_pictures() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("library");
         let external = tmp.path().join("external");
@@ -874,17 +877,18 @@ mod tests {
         let front = "---\ntags: [important]\n---\n\n";
         std::fs::write(&path, format!("{front}![Chart](diagram%20with%20spaces.png)\n\n![Again](diagram%20with%20spaces.png)\n")).unwrap();
         let mut store = crate::store::Store::open_at(root.clone()).unwrap();
-        let id = store.open_local(&path).unwrap();
-        let doc = store.load(&id).unwrap();
-        let copy = store.create_markdown(&doc, &store.front_matter_of(&id)).unwrap();
-        let written = std::fs::read_to_string(store.file_path(&copy).unwrap()).unwrap();
-        assert!(written.starts_with(front));
-        assert_eq!(written.matches("../Images/").count(), 2);
+        let original = std::fs::read(&path).unwrap();
+        let copy = super::import_markdown(&mut store, &path, None, None).unwrap();
+        let body = store.file_path(&copy).unwrap();
+        assert_eq!(body, root.join(format!("Notes/{copy}.xml")));
+        let written = std::fs::read_to_string(body).unwrap();
+        assert_eq!(written.matches(&format!("Images/{copy}/")).count(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
         let images: Vec<_> = std::fs::read_dir(root.join("Images").join(&copy)).unwrap().collect();
         assert_eq!(images.len(), 1);
         assert_eq!(std::fs::read(images[0].as_ref().unwrap().path()).unwrap(), std::fs::read(&picture).unwrap());
         std::fs::rename(external, tmp.path().join("moved")).unwrap();
         let imported = store.load(&copy).unwrap();
-        assert!(imported.asset_sources().iter().all(|src| std::path::Path::new(src).is_file()));
+        assert!(imported.asset_sources().iter().all(|src| root.join(src).is_file()));
     }
 }

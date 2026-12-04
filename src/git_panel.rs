@@ -168,7 +168,6 @@ fn labels(status: &Status) -> impl Iterator<Item = (&Change, String, String)> {
             DRAWING => tr("画板", "Drawing"),
             IMAGE => tr("图片", "Image"),
             FILES => tr("附件", "Attachment"),
-            NOTES if path.ends_with(".md") => "Markdown",
             NOTES => "DocxXML",
             "quiet.json" => tr("文档库清单", "Library manifest"),
             ".gitattributes" => tr("Git 属性", "Git attributes"),

@@ -9,7 +9,7 @@ Quiet.md 是一个单进程 GPUI 应用（Rust，约 4 万行）。一篇文档�
 
 依赖只能从应用指向 core。core 里的模块只引用 core 里的模块。
 
-文档库布局由共享清单的版本定义。`manifest.rs` 定义根目录 `quiet.json`（version 4，`notes` / `trash`），每篇文档都可以通过 `parentId` 组织子文档。`virtual_store.rs` 管理共享元数据、正文收录和回收站。正文固定在 `Notes/<UUID>.xml|md`。移动、重命名及移入回收站只更新清单。`assets.rs` 在粘贴和写入正文时将本地图片、附件和画板图源分别归入 `Images/<UUID>/`、`Files/<UUID>/` 和 `Drawings/<UUID>/`。本机状态单独保存。见 [FORMAT.md](FORMAT.md)。
+文档库布局由共享清单的版本定义。`manifest.rs` 定义根目录 `quiet.json`（version 5，`notes` / `trash`），每篇文档都可以通过 `parentId` 组织子文档。`virtual_store.rs` 管理共享元数据、正文收录和回收站。正文固定在 `Notes/<UUID>.xml`。移动、重命名及移入回收站只更新清单。`assets.rs` 在粘贴和写入正文时将本地图片、附件和画板图源分别归入 `Images/<UUID>/`、`Files/<UUID>/` 和 `Drawings/<UUID>/`。本机状态单独保存。见 [FORMAT.md](FORMAT.md)。
 
 打开文档库时，`Store::open_library_at` 在存储布局就绪后，用 Store 写锁初始化缺失的本地 Git 仓库。`git.rs` 通过内嵌 libgit2 完成提交、历史、推送、克隆和快进拉取；`git/lfs.rs` 实现资源的 LFS 指针、对象缓存与 HTTP 传输，`git/transport.rs` 处理 SSH 私钥认证、LFS SSH 认证与按 URL 匹配的 CA 配置；`git_store.rs` 负责 Store 写锁和历史文档读取。打开文档库和同步 Git 时校验 `quiet.json` 的 `version` 字段。配置界面在 `src/git.rs`，变更列表与只读对比在 `src/git_panel.rs`（XML 按块保留格式，文本与源码按行）。Git 操作在后台执行，无需系统 Git / Git LFS。`src/git/auto_pull.rs` 为文档库维护一个定时器。下载期间编辑照常进行，应用远端版本前检查各窗口的编辑状态，并在 Store 写锁内重新核对 Git 配置、HEAD 和工作区。详见 [GIT.md](GIT.md)。
 
@@ -90,7 +90,7 @@ Core 的不变量由 `crates/core/src/editor/fuzz_tests.rs` 在每一步随机�
 - 文档图标和折叠状态不进历史：撤销和重做时，`keep_outside_history` 保留它们当前的值。
 - `generation` 在每次改动（包括折叠）时递增。渲染缓存、目录、字数统计都靠它判断是否需要重算。
 
-原生文档中，图片本身和块手柄都可以开始拖动。左右放置由 `Core::move_image_beside` 把图片组合进现有的 `Grid` / `Column`，上下放置仍走 `move_blocks`；同一行的独立图片重排时保留列宽，列中已有多张图片时只在目标图片处嵌套分栏。空列和只剩一列的分栏由 `normalize` 收拢。图片分栏在窄容器内保持横排，图片按列宽等比缩小；Markdown 不提供左右放置。
+原生文档中，图片本身和块手柄都可以开始拖动。左右放置由 `Core::move_image_beside` 把图片组合进现有的 `Grid` / `Column`，上下放置仍走 `move_blocks`；同一行的独立图片重排时保留列宽，列中已有多张图片时只在目标图片处嵌套分栏。空列和只剩一列的分栏由 `normalize` 收拢。图片分栏在窄容器内保持横排，图片按列宽等比缩小。
 
 快照方案简单可靠，代价是长文档每一步要复制整篇。百万字文档的历史实测中，输入同步帧处理 p50 为 5.06ms；这不包含屏幕呈现延迟，测试版本和口径见 README。
 
@@ -133,7 +133,7 @@ Core 的不变量由 `crates/core/src/editor/fuzz_tests.rs` 在每一步随机�
 | `docxml.rs` | DocxXML 解析与序列化；`to_inline` 构造行内对象 |
 | `store.rs` | 文档库读写、索引恢复、回收站、设置；`image_path` |
 | `paste.rs` | HTML / Markdown → block（粘贴和导入共用） |
-| `markdown.rs` | 导出 Markdown |
+| `markdown.rs` | 导入和导出 Markdown |
 | `lang.rs` | 代码语言表 |
 | `palette.rs` | 文字色、背景色、高亮块色板（RGBA，不依赖 GPUI；`theme.rs` 转成 GPUI 颜色） |
 | `time.rs` | 日期换算、按目标日期应用系统时区规则（含夏令时）、当前时间 |

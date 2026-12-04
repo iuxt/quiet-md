@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 const SAVE_DELAY: Duration = Duration::from_millis(500);
 const SAVE_MAX_DELAY: Duration = Duration::from_secs(2);
 
-actions!(workspace, [NewDoc, OpenFile, ImportDoc, ImportFolder, ToggleSidebar, FocusSearch, FindInDoc, ReplaceInDoc, OpenSettings, OpenAbout, GoHome, CloseWindow, Quit,
+actions!(workspace, [NewDoc, ImportDoc, ImportFolder, ToggleSidebar, FocusSearch, FindInDoc, ReplaceInDoc, OpenSettings, OpenAbout, GoHome, CloseWindow, Quit,
     ReplayOnboarding, HideApp, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, NewTab, CloseTab, NextTab, PreviousTab]);
 
 /// The menu bar, in the interface language.
@@ -50,7 +50,6 @@ pub fn set_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action(tr("新建文档", "New Document"), NewDoc),
                 MenuItem::action(tr("新建笔记窗口", "New Note Window"), crate::quick_note::QuickNew),
-                MenuItem::action(tr("打开 Markdown 文件…", "Open Markdown File…"), OpenFile),
                 MenuItem::action(tr("导入为文档…", "Import as Document…"), ImportDoc),
                 MenuItem::action(tr("导入文件夹…", "Import Folder…"), ImportFolder),
                 MenuItem::separator(),
@@ -100,7 +99,6 @@ pub fn bind_keys(cx: &mut App) {
         // For trying the first-launch pages; not listed in Settings › Shortcuts.
         KeyBinding::new("cmd-alt-shift-o", ReplayOnboarding, None),
         KeyBinding::new("cmd-shift-i", ImportDoc, None),
-        KeyBinding::new("cmd-o", OpenFile, None),
         KeyBinding::new("cmd-alt-home", GoHome, None),
         KeyBinding::new("cmd-shift-w", CloseWindow, None),
         KeyBinding::new("cmd-t", NewTab, Some("Workspace")),
@@ -232,12 +230,8 @@ pub enum Confirm {
     /// 设置 › 文档库 › 更改…: open this folder as the library (#94), after a restart.
     SwitchLibrary(std::path::PathBuf),
     /// Dropped on the sidebar from outside: import it into the library there?
-    Import { what: DropImport, target: crate::sidebar_drop::SidebarDropAt },
+    Import { paths: Vec<std::path::PathBuf>, target: crate::sidebar_drop::SidebarDropAt },
 }
-
-/// What a sidebar drop would import: files and folders from the Finder, or a 本机文件.
-#[derive(Clone, Debug)]
-pub enum DropImport { Files(Vec<std::path::PathBuf>), Local(String) }
 
 /// What to do once the open document is safely on disk (or its changes given up).
 pub type AfterSave = Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
@@ -270,7 +264,7 @@ pub struct Workspace {
     /// 通用's language dropdown while open: the highlighted language.
     pub lang_menu: Option<crate::settings::Lang>,
     pub lang_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
-    /// 通用's other dropdowns (快捷新建, 网页搜索, 打开链接): the open one, and
+    /// 通用's other dropdowns (网页搜索, 打开链接): the open one, and
     /// where each button was drawn last frame.
     pub pref_menu: Option<crate::settings::PrefMenu>,
     pub pref_anchors: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<&'static str, Bounds<Pixels>>>>,
@@ -293,7 +287,6 @@ pub struct Workspace {
     pub sidebar_drag: bool,
     /// The window's minimum width as last given to it (`DOC_MIN_W` plus the sidebar).
     min_w: f32,
-    pub create_menu: Option<(Option<String>, Point<Pixels>)>,
     /// The 导入 menu: its parent document and anchor.
     pub import_menu: Option<(Option<String>, Point<Pixels>)>,
     /// The Home header's … menu anchor.
@@ -341,10 +334,10 @@ pub struct Workspace {
     pub toast: Option<(ToastKind, SharedString, Instant)>,
     toast_task: Option<Task<()>>,
     /// Folded sidebar sections: 置顶, 我的文档.
-    pub folded: [bool; 3],
+    pub folded: [bool; 2],
     /// Expanded pages of the 我的文档 tree.
     pub expanded: HashSet<String>,
-    /// Where a drag from outside the tree (the Finder, 本机文件) would land in the sidebar.
+    /// Where a drag from outside the tree (the Finder) would land in the sidebar.
     pub sidebar_drop: Option<crate::sidebar_drop::SidebarDropAt>,
     pub move_dlg: Option<crate::tree::MoveDialog>,
     /// 导出 Markdown 设置.
@@ -548,7 +541,6 @@ impl Workspace {
             sidebar_width,
             min_w: 0.,
             sidebar_drag: false,
-            create_menu: None,
             import_menu: None,
             place_menu: None,
             folder_drag: Default::default(),
@@ -584,7 +576,7 @@ impl Workspace {
             more_btn_bounds: Rc::new(Cell::new(None)),
             native_sidebar: Default::default(),
             shortcuts: false,
-            folded: [false; 3],
+            folded: [false; 2],
             expanded: HashSet::new(),
             sidebar_drop: None,
             move_dlg: None,
@@ -697,7 +689,6 @@ impl Workspace {
             let mut e = Editor::new(id.to_string(), core, modified, width, window, cx);
             e.restore_top = top;
             e.cat_pinned = pinned;
-            e.markdown = meta.as_ref().is_some_and(|m| m.markdown);
             if let Some(m) = &meta {
                 e.created = m.created;
                 e.info = m.info;
@@ -815,11 +806,10 @@ impl Workspace {
         }
     }
 
-    /// ⌘N / the 文件 menu: create the 快捷新建 type (a fixed one, or the last
-    /// one made from the 新建 menu) in the current place.
+    /// ⌘N / the 文件 menu: create a document beside the current one.
     pub fn new_doc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let parent = self.creation_parent();
-        self.create_doc(crate::settings::quick_new_markdown(), parent, window, cx);
+        self.create_doc(parent, window, cx);
     }
 
     /// Ask before 删除: a confirmation, then the 回收站.
@@ -1602,7 +1592,6 @@ impl Render for Workspace {
         let resize_overlay = self.render_resize_overlay(cx);
         let folder_drag_overlay = self.render_folder_drag_overlay(cx);
         let file_drop = self.render_file_drop(window, cx);
-        let create_menu = self.render_create_menu(cx);
         let import_menu = self.render_import_menu(cx);
         let place_menu = self.render_place_menu(cx);
         let search = self.render_search(window, cx);
@@ -1706,7 +1695,6 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &GoHome, _, cx| w.show_view(View::Home, cx)))
             .on_action(cx.listener(|w, _: &NewDoc, window, cx| { if !w.drawing_open(cx) { w.new_doc(window, cx); } }))
             .on_action(cx.listener(|w, _: &ImportDoc, window, cx| { if !w.drawing_open(cx) { w.open_import(window, cx); } }))
-            .on_action(cx.listener(|w, _: &OpenFile, window, cx| { if w.drawing_open(cx) { window.dispatch_action(Box::new(crate::editor::drawing::OpenDrawing), cx); } else { w.open_file_dialog(window, cx); } }))
             .on_action(cx.listener(|w, _: &ImportFolder, window, cx| { if !w.drawing_open(cx) { w.open_import_folder(window, cx); } }))
             .on_action(cx.listener(|w, _: &ToggleSidebar, _, cx| {
                 w.sidebar_open = !w.sidebar_open;
@@ -1816,7 +1804,6 @@ impl Render for Workspace {
             .when(self.file_history.busy || self.store.file_task_busy(), |d| d.child(deferred(div().id("file-history-pending").absolute().inset_0().occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())).with_priority(20)))
-            .children(create_menu)
             .children(import_menu)
             .children(place_menu)
             .children(toast)

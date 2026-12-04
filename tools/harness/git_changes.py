@@ -23,10 +23,10 @@ body = "<title>Git regression</title>\n<p>Review this updated body.</p>\n<p>A ne
 (source / f"Notes/{doc_id}.xml").write_text(body)
 metadata = json.loads((source / "quiet.json").read_text())
 new = dict(metadata["notes"][0])
-new.update(id="bbbbbbbb-0000-4000-8000-000000000002", filename="bbbbbbbb-0000-4000-8000-000000000002.md", title="发布检查清单")
+new.update(id="bbbbbbbb-0000-4000-8000-000000000002", filename="bbbbbbbb-0000-4000-8000-000000000002.xml", title="发布检查清单")
 metadata["notes"].append(new)
 (source / "quiet.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2))
-(source / "Notes" / new["filename"]).write_text("# 发布检查清单\n\n- 检查文档和资源\n- 验证 Git 文件对比\n")
+(source / "Notes" / new["filename"]).write_text("<title>发布检查清单</title>\n<ul><li>检查文档和资源</li><li>验证 Git 文件对比</li></ul>\n")
 (source / "Files").mkdir(exist_ok=True)
 (source / "Files/attachment.bin").write_bytes(b"\0binary attachment")
 prefs = source / ".quiet/preferences.json"
@@ -50,7 +50,7 @@ shot source-diff
 click 380 347
 move 1220 800
 wait 500
-shot added-markdown
+shot added-document
 click 380 427
 move 1220 800
 wait 500
@@ -82,10 +82,10 @@ subprocess.run([sys.executable, str(here / "run.py"), str(script), str(source), 
 lib = run / "lib"
 assert (lib / f"Notes/{doc_id}.xml").read_text() == body, "Diff must stay read-only"
 assert (lib / ".git/refs/heads/main").read_text() != head_before, "Panel commit did not advance HEAD"
-for name in ("text-diff", "source-diff", "added-markdown", "metadata-diff", "binary-change", "narrow-diff", "clean-worktree"):
+for name in ("text-diff", "source-diff", "added-document", "metadata-diff", "binary-change", "narrow-diff", "clean-worktree"):
     assert (run / f"{name}.png").is_file(), name
 assert "panicked" not in (run / "log").read_text()
-print(f"Git changes: readonly diff, text/source, Markdown, metadata, binary, narrow window and commit verified; screenshots: {run}")
+print(f"Git changes: readonly diff, text/source, new document, metadata, binary, narrow window and commit verified; screenshots: {run}")
 
 def replay(name, steps):
     script = work / f"{name}.txt"
@@ -145,7 +145,7 @@ shot selected-committed
 """)
 files = committed_files(selected / "lib/.git")
 assert files[f"Notes/{doc_id}.xml"].decode() == body, "The + button must stage the selected body"
-assert f"Notes/{new['filename']}" not in files, "Unstaged Markdown must stay uncommitted"
+assert f"Notes/{new['filename']}" not in files, "Unstaged document must stay uncommitted"
 assert "Files/attachment.bin" not in files, "Unstaged attachment must stay uncommitted"
 assert len(json.loads(files["quiet.json"])["notes"]) == 1, "Unstaged metadata must stay uncommitted"
 print(f"Git staging: +, unstage and selected-file commit verified; screenshots: {selected}")

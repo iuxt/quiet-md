@@ -41,7 +41,7 @@ def library(root, docs):
         (root / f"Notes/{key}.{ext}").write_text(text)
         notes.append({"id": key, "title": title, "filename": f"{key}.{ext}", "parentId": None,
                       "options": {"root_order": i, "created": 1794900000, "modified": 1794900000}})
-    (root / "quiet.json").write_text(json.dumps({"version": 4, "notes": notes, "trash": []}))
+    (root / "quiet.json").write_text(json.dumps({"version": 5, "notes": notes, "trash": []}))
 
 
 def main():
@@ -74,8 +74,8 @@ def main():
                      "phase idle-released\nidle 40000\n", 240)
     cases["five-million"] = ([("Five million", million * 5, "xml")], PRELUDE + edit_note("Five million", mixed=True) + edit +
                              "phase idle-large\nidle 40000\n", 240)
-    md = "\n\n".join(f"Paragraph {i:05d}. " + "Markdown content 中文测试. " * 8 for i in range(6000))
-    cases["markdown"] = ([("Large Markdown", md, "md")], PRELUDE + edit_note("Large Markdown") + edit +
+    prose = "<title>Large prose</title>\n" + "\n".join(f"<p>Paragraph {i:05d}. " + "Long text 中文测试. " * 8 + "</p>" for i in range(6000))
+    cases["prose"] = ([("Large prose", prose, "xml")], PRELUDE + edit_note("Large prose") + edit +
                          "phase idle-large\nidle 15000\n", 180)
     cases["paragraph"] = ([("Long paragraph", "<p>" + "中文 mixed text 0123456789 " * 8000 + "</p>", "xml")],
                           PRELUDE + edit_note("Long paragraph") + edit + "phase settled\nidle 5000\n", 150)

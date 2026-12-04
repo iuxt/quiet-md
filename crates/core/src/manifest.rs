@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::store::{InfoRow, Meta, PageWidth};
 
 /// Version of the shared manifest and its on-disk library layout.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 pub const FILE: &str = "quiet.json";
 pub const NOTES: &str = "Notes";
 pub(crate) const MAX_BYTES: usize = 16 << 20;
@@ -120,7 +120,7 @@ impl Manifest {
         let mut index = HashMap::new();
         for n in &self.notes {
             index.insert(n.id.clone(), Meta { parent: n.parent.clone(), created: n.created, modified: n.modified,
-                name: Some(n.title.clone()), markdown: n.filename.ends_with(".md"), rel: format!("{NOTES}/{}", n.filename), ..n.options.meta() });
+                name: Some(n.title.clone()), rel: format!("{NOTES}/{}", n.filename), ..n.options.meta() });
         }
         index
     }
@@ -128,16 +128,16 @@ impl Manifest {
     pub fn deleted_meta(t: &Deleted) -> Meta {
         Meta { parent: t.parent.clone(), created: t.created, modified: t.modified,
             name: Some(t.title.clone()),
-            markdown: t.filename.ends_with(".md"), rel: t.body_rel(), ..t.options.meta() }
+            rel: t.body_rel(), ..t.options.meta() }
     }
 
     pub fn update(&self, index: &HashMap<String, Meta>, trash: impl Iterator<Item = Deleted>) -> Self {
         let mut next = Self { extra: self.extra.clone(), ..Default::default() };
         let extras: HashMap<_, _> = self.notes.iter().map(|n| (&n.id, &n.extra))
             .chain(self.trash.iter().map(|t| (&t.id, &t.extra))).collect();
-        for (id, m) in index.iter().filter(|(_, m)| !m.local()) {
+        for (id, m) in index {
             let extra = extras.get(id).map(|extra| (*extra).clone()).unwrap_or_default();
-            next.notes.push(Note { id: id.clone(), title: m.name.clone().unwrap_or_default(), filename: format!("{id}.{}", if m.markdown { "md" } else { "xml" }),
+            next.notes.push(Note { id: id.clone(), title: m.name.clone().unwrap_or_default(), filename: format!("{id}.xml"),
                 parent: m.parent.clone(), created: m.created, modified: m.modified, options: Options::of(m), extra });
         }
         // Explicit order fields determine the sidebar; stable id ordering minimizes Git noise.
@@ -167,7 +167,7 @@ fn validate_parents<'a>(parents: &HashMap<&'a str, Option<&'a str>>, allow_missi
 }
 
 pub fn validate_filename(id: &str, filename: &str) -> Result<()> {
-    ensure!(filename == format!("{id}.xml") || filename == format!("{id}.md"), "文章文件名必须是固定 UUID.xml 或 UUID.md"); Ok(())
+    ensure!(filename == format!("{id}.xml"), "文章文件名必须是固定 UUID.xml"); Ok(())
 }
 
 mod timestamp {

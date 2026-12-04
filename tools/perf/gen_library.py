@@ -187,5 +187,5 @@ for i, (title, body) in enumerate(docs):
     t = t0 - i * 5400
     notes.append({"id": did, "title": title, "filename": f"{did}.xml", "createdAt": stamp(t - 86400 * 3), "updatedAt": stamp(t)})
 with open(f"{out}/quiet.json", "w") as f:
-    json.dump({"version": 4, "notes": notes, "trash": []}, f, indent=2)
+    json.dump({"version": 5, "notes": notes, "trash": []}, f, indent=2)
 print(f"{len(docs)} docs; big doc {n:,} chars in {ch} chapters")

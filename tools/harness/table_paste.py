@@ -1,6 +1,6 @@
 """Content-aware Markdown table widths, through the native paste/import paths.
 
-Build with --release --features devtools, then run this file. Needs Pillow.
+Build with --release --features devtools, then run this file.
 FDL_BIN selects another build. Only a fake clipboard and scratch libraries are used.
 """
 import json
@@ -11,8 +11,6 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
-from PIL import Image
-
 here = Path(__file__).resolve().parent
 work = Path(tempfile.mkdtemp(prefix="quiet-table-paste-"))
 source = work / "source"
@@ -20,7 +18,7 @@ source = work / "source"
 doc_id = "aaaaaaaa-0000-0000-0000-000000000001"
 (source / ".quiet").mkdir()
 (source / "quiet.json").write_text(json.dumps({
-    "version": 4, "trash": [],
+    "version": 5, "trash": [],
     "notes": [{"id": doc_id, "title": "Markdown table widths", "filename": f"{doc_id}.xml", "createdAt": "1970-01-01T00:00:01Z", "updatedAt": "1970-01-01T00:00:01Z"}],
 }))
 (source / ".quiet/preferences.json").write_text(json.dumps({
@@ -96,23 +94,13 @@ assert all(not "".join(p.itertext()) for p in doc.findall("p"))
 print("undo: restored empty paste target", flush=True)
 verify(run("redo", paste + "key cmd-z\nwait 200\nkey cmd-shift-z"), expected)
 imported = run("import", f"pick {clipboard}\nkey cmd-shift-i")
-files = list((imported / "lib" / "Notes").glob("*.md"))
-assert len(files) == 1 and files[0].read_bytes() == clipboard.read_bytes()
-# Markdown files store text, not column widths. Check the rendered grid's
-# vertical borders in a blank strip below the first data row's text.
-im = Image.open(imported / "result.png").convert("RGB")
-scale = im.width / 1200
-runs = []
-for x in range(round(330 * scale), round(1000 * scale)):
-    if min(im.getpixel((x, round(265 * scale)))) < 250:
-        if runs and runs[-1][-1] == x - 1:
-            runs[-1].append(x)
-        else:
-            runs.append([x])
-assert len(runs) == 4, f"expected four column edges; see {imported}"
-edges = [runs[0][-1] / scale] + [r[0] / scale for r in runs[1:]]
-assert all(abs(edges[i + 1] - edges[i] - w) <= 2 for i, w in enumerate([50, 72, 480])), edges
-print("import: rendered content-aware widths", flush=True)
+notes = json.loads((imported / "lib/quiet.json").read_text())["notes"]
+entry = next(note for note in notes if note["id"] != doc_id)
+assert entry["filename"] == f'{entry["id"]}.xml'
+body = (imported / "lib/Notes" / entry["filename"]).read_text()
+table = ET.fromstring("<doc>" + body + "</doc>").find("table")
+assert [column.get("width") for column in table.findall("colgroup/col")] == ["50", "72", "480"]
+print("import: saved DocxXML with content-aware widths", flush=True)
 
 resized = run("resize", "move 396 230\nwait 200\ndrag 396 230 426 230", pasted / "lib")
 assert [c.get("width") for c in tables(resized)[0].findall("colgroup/col")] == ["80", "72", "480"]

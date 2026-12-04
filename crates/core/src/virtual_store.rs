@@ -7,7 +7,7 @@ struct Adoption { source: String, destination: String, id: String }
 
 impl Store {
     pub(super) fn manifest_title(&self, id: &str, doc: &mut Document) {
-        if let Some(meta) = self.index.get(id).or_else(|| self.trash.get(id).map(|t| &t.meta)).filter(|m| !m.local()) && let Some(title) = &meta.name && doc.title.text != *title {
+        if let Some(meta) = self.index.get(id).or_else(|| self.trash.get(id).map(|t| &t.meta)) && let Some(title) = &meta.name && doc.title.text != *title {
             doc.title = crate::model::RichText::plain(title);
         }
     }
@@ -38,10 +38,6 @@ impl Store {
         let local = self.read_local();
         let mut index = manifest.index();
         for (id, m) in &mut index { m.opened = local.opened.get(id).copied().unwrap_or(0); }
-        for (id, meta) in local.files {
-            anyhow::ensure!(!index.contains_key(&id), "本机文件与文档库 UUID 冲突");
-            index.insert(id, meta);
-        }
         std::fs::create_dir_all(crate::git::safe_path(&self.root, NOTES)?)?;
         self.index = index;
         self.trash = manifest.trash.iter().map(|t| (t.id.clone(), Trashed { meta: Manifest::deleted_meta(t), deleted: t.deleted, root: t.root.clone() })).collect();
@@ -55,7 +51,7 @@ impl Store {
             .chain(original.trash.iter().map(|t| (&t.id, &t.extra))).collect();
         let deleted = trash.iter().map(|(id, t)| Deleted {
             id: id.clone(), title: t.meta.name.clone().unwrap_or_default(),
-            filename: format!("{id}.{}", ext_of(&t.meta)), parent: t.meta.parent.clone(),
+            filename: format!("{id}.xml"), parent: t.meta.parent.clone(),
             created: t.meta.created, modified: t.meta.modified, deleted: t.deleted, root: t.root.clone(),
             options: crate::manifest::Options::of(&t.meta),
             extra: extras.get(id).map(|e| (*e).clone()).unwrap_or_default(),
@@ -93,8 +89,7 @@ impl Store {
                     if let Some((time, len)) = stamp { self.parsed.insert(id.clone(), (time, len, parsed.clone())); reparsed = true; }
                     Some(parsed)
                 })).unwrap_or_default();
-            if meta.local() && stamp.is_none() { continue }
-            let title = if meta.local() { self.markdown_title(&id) } else { meta.name.clone().unwrap_or(parsed.title) };
+            let title = meta.name.clone().unwrap_or(parsed.title);
             out.push(Entry { id, meta, title, icon: parsed.icon, body: parsed.body, reminders: parsed.reminders, links: parsed.links });
         }
         let cached = self.parsed.len();
@@ -102,18 +97,6 @@ impl Store {
         self.parsed.retain(|id, _| seen.contains(id.as_str()));
         if reparsed || self.parsed.len() != cached { let _ = self.save_parsed(); }
         out
-    }
-
-    pub(super) fn normalize_adopted_body(&self, id: &str, text: &str, markdown: bool) -> Result<Option<String>> {
-        let notes = self.root.join(NOTES);
-        let doc = if markdown { crate::markdown::parse_file(text, "", Some(&notes)) } else { docxml::parse(text)? };
-        let std::borrow::Cow::Owned(doc) = assets::normalize_assets(&self.root, id, &doc, markdown, false)? else { return Ok(None) };
-        if !markdown { return Ok(Some(docxml::serialize(&doc))); }
-        let front = crate::markdown::front_matter(text.trim_start_matches('\u{feff}')).0;
-        let written = crate::markdown::write_file_with(&doc, front, &crate::markdown::Options {
-            library_root: Some(&self.root), base: Some(&notes), relative_from: Some(NOTES), original: Some(text), ..Default::default()
-        }).text;
-        Ok(Some(if text.starts_with('\u{feff}') { format!("\u{feff}{written}") } else { written }))
     }
 
     fn adopt_virtual_notes(&mut self) -> Result<()> {
@@ -134,27 +117,27 @@ impl Store {
             }
             std::fs::remove_file(&journal)?;
         }
-        let mut known: HashSet<_> = self.index.values().filter(|m| !m.local()).map(|m| m.rel.clone())
+        let mut known: HashSet<_> = self.index.values().map(|m| m.rel.clone())
             .chain(self.manifest.trash.iter().map(Deleted::body_rel)).collect();
         for entry in std::fs::read_dir(self.root.join(NOTES))? {
             let entry = entry?;
             anyhow::ensure!(!entry.file_type()?.is_symlink(), "正文文件不能使用符号链接");
             if !entry.file_type()?.is_file() { continue }
             let name = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("正文文件名不是 UTF-8"))?;
-            let markdown = match entry.path().extension().and_then(|s| s.to_str()) { Some("md") => true, Some("xml") => false, _ => continue };
+            if !name.ends_with(".xml") { continue }
             if known.contains(&format!("{NOTES}/{name}")) { continue }
             let stem = Path::new(&name).file_stem().unwrap().to_string_lossy().into_owned();
             let id = uuid::Uuid::parse_str(&stem).map(|u| u.to_string()).unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
             anyhow::ensure!(!self.index.contains_key(&id) && !self.trash.contains_key(&id), "正文 UUID 冲突，未覆盖：{id}");
             let text = std::fs::read_to_string(entry.path())?;
-            if markdown && (crate::markdown::is_excalidraw_path(&entry.path()) || crate::markdown::is_obsidian_drawing(&text)) { continue }
-            let title = if markdown { stem } else { docxml::parse(&text)?.title.text };
-            let rel = format!("{NOTES}/{id}.{}", if markdown { "md" } else { "xml" });
-            if let Some(normalized) = self.normalize_adopted_body(&id, &text, markdown)? {
-                write_atomic(&entry.path(), normalized.as_bytes())?;
+            let doc = docxml::parse(&text)?;
+            let title = doc.title.text.clone();
+            let rel = format!("{NOTES}/{id}.xml");
+            if let std::borrow::Cow::Owned(doc) = assets::normalize_assets(&self.root, &id, &doc, false)? {
+                write_atomic(&entry.path(), docxml::serialize(&doc).as_bytes())?;
             }
             if rel != format!("{NOTES}/{name}") {
-                let to = self.uuid_rel(NOTES, &id, if markdown { "md" } else { "xml" })?;
+                let to = self.uuid_rel(NOTES, &id, "xml")?;
                 let pending = Adoption { source: format!("{NOTES}/{name}"), destination: rel.clone(), id: id.clone() };
                 std::fs::create_dir_all(journal.parent().context("自动收录记录目录不存在")?)?;
                 write_atomic(&journal, &serde_json::to_vec(&pending)?)?;
@@ -165,7 +148,7 @@ impl Store {
             let t = now();
             let mut index = self.index.clone();
             known.insert(rel.clone());
-            index.insert(id, Meta { created: t, modified: t, name: Some(title), rel, markdown, ..Default::default() });
+            index.insert(id, Meta { created: t, modified: t, name: Some(title), rel, ..Default::default() });
             self.commit_virtual_metadata(index, self.trash.clone())?;
             if journal.exists() { std::fs::remove_file(&journal)?; }
         }
@@ -214,13 +197,13 @@ impl Store {
 mod tests {
     use super::*;
     #[test]
-    fn interrupted_adoption_restores_original_markdown_title() {
+    fn interrupted_adoption_restores_original_xml_title() {
         let root = std::env::temp_dir().join(format!("quiet-adoption-{}", uuid::Uuid::new_v4()));
         let mut store = Store::open_at(root.clone()).unwrap();
         let id = uuid::Uuid::new_v4().to_string();
-        let source = "Notes/Original title.md".to_string();
-        let destination = format!("Notes/{id}.md");
-        std::fs::write(root.join(&source), "Some text").unwrap();
+        let source = "Notes/Original title.xml".to_string();
+        let destination = format!("Notes/{id}.xml");
+        std::fs::write(root.join(&source), "<title>Original title</title><p>Some text</p>").unwrap();
         let journal = root.join(".quiet/adoption.json");
         std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
         write_atomic(&journal, &serde_json::to_vec(&Adoption { source: source.clone(), destination: destination.clone(), id }).unwrap()).unwrap();
@@ -233,10 +216,10 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn failed_adoption_manifest_write_keeps_markdown_title() {
+    fn failed_adoption_manifest_write_keeps_xml_title() {
         let root = std::env::temp_dir().join(format!("quiet-adoption-failure-{}", uuid::Uuid::new_v4()));
         let mut store = Store::open_at(root.clone()).unwrap();
-        std::fs::write(root.join("Notes/Original title.md"), "Some text").unwrap();
+        std::fs::write(root.join("Notes/Original title.xml"), "<title>Original title</title><p>Some text</p>").unwrap();
         let manifest = root.join(FILE); let saved = root.join("saved-manifest.json");
         std::fs::rename(&manifest, &saved).unwrap(); std::fs::create_dir(&manifest).unwrap();
         assert!(store.adopt_virtual_notes().is_err());

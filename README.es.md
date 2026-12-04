@@ -45,7 +45,7 @@
 
 **⚡ Rápida, con la rapidez de lo nativo.** Toda la interfaz se dibuja en la GPU con Rust y [GPUI](https://www.gpui.rs/). Sin WebView ni Electron. En un documento de un millón de caracteres, escribir, borrar y desplazarse se mantienen por debajo de 6 ms por fotograma en el P95.
 
-**🔒 Local primero. Tus archivos son tuyos.** Sin cuenta, sin nube y, por defecto, nada sale a la red. Tu biblioteca es una carpeta normal en tu ordenador: `quiet.json` gestiona la jerarquía de los documentos y sus títulos, mientras que el contenido se guarda en rutas fijas `Notes/<UUID>.xml` (o `.md`). Mover o renombrar una entrada solo cambia los metadatos. Gestiónala con Git, iCloud o la herramienta de sincronización que prefieras; si algún día dejas de usar Quiet.md, tus archivos siguen ahí.
+**🔒 Local primero. Tus archivos son tuyos.** Sin cuenta, sin nube y, por defecto, nada sale a la red. Tu biblioteca es una carpeta normal en tu ordenador: `quiet.json` gestiona la jerarquía de los documentos y sus títulos, mientras que el contenido se guarda en rutas fijas `Notes/<UUID>.xml`. Mover o renombrar una entrada solo cambia los metadatos. Gestiónala con Git, iCloud o la herramienta de sincronización que prefieras; si algún día dejas de usar Quiet.md, tus archivos siguen ahí.
 
 **📝 Un editor de texto enriquecido completo que habla DocxXML de Feishu (Lark).** Las notas se guardan en el formato DocxXML de los documentos de Feishu (Lark), así que copiar y pegar, importar y exportar conservan la estructura. Títulos, tareas, tablas, columnas, destacados, código, ecuaciones, imágenes y adjuntos: están todos los bloques que buscas al escribir documentos.
 
@@ -72,7 +72,7 @@
 
 Las descargas actuales son **versiones estables** de [iuxt/quiet-md Releases](https://github.com/iuxt/quiet-md/releases). macOS usa firma ad-hoc sin notarización; el instalador de Windows no está firmado. Descarga e instala manualmente. Cada paquete incluye una suma SHA-256. Consulta la [guía de publicación](docs/RELEASES.md).
 
-En el primer arranque eliges el idioma, dónde guardar la biblioteca y el atajo de notas rápidas, y puedes copiar tus notas de Obsidian, Logseq, iA Writer o Typora. Nunca sobrescribe las notas que ya tengas.
+En el primer arranque eliges el idioma, dónde guardar la biblioteca y el atajo de notas rápidas. También puedes elegir una carpeta e importar sus notas Markdown como documentos DocxXML.
 
 La interfaz está disponible en inglés, chino simplificado, japonés, coreano, español, francés y árabe.
 

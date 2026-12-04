@@ -291,7 +291,7 @@ impl Editor {
     /// The 添加图标 / 添加封面 row: shown on header hover.
     pub(super) fn header_entries(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let doc = &self.core.doc;
-        let nothing_to_add = self.markdown || (doc.icon.is_some() && doc.cover.is_some());
+        let nothing_to_add = doc.icon.is_some() && doc.cover.is_some();
         if self.read_only || (nothing_to_add && !self.info.hidden) {
             return None;
         }
@@ -302,11 +302,10 @@ impl Editor {
                 .left_0()
                 .h(px(28.))
                 .flex()
-                // A Markdown file has neither.
-                .when(doc.icon.is_none() && !self.markdown, |d| {
+                .when(doc.icon.is_none(), |d| {
                     d.child(meta_entry("add-doc-icon", "smile-plus", crate::settings::text("添加图标")).on_click(cx.listener(|e, _, window, cx| e.add_doc_icon(window, cx))))
                 })
-                .when(doc.cover.is_none() && !self.markdown, |d| d.child(meta_entry("add-doc-cover", "image", crate::settings::text("添加封面")).relative()
+                .when(doc.cover.is_none(), |d| d.child(meta_entry("add-doc-cover", "image", crate::settings::text("添加封面")).relative()
                     .child({ let bounds = self.cover_ui.edit_bounds.clone(); canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().inset_0() })
                     .on_click(cx.listener(|e, _, _, cx| e.add_cover(cx)))))
                 .when(self.info.hidden, |d| d.child(meta_entry("show-doc-info", "doc-info", crate::settings::text("展示文档信息")).on_click(cx.listener(|e, _, _, cx| e.show_info(cx)))))

@@ -20,7 +20,7 @@ source = work / "source"
 (source / ".quiet/preferences.json").write_text(json.dumps({
     "theme": "craft", "appearance": "light", "english": True, "quick_hotkey": False,
 }))
-(source / "quiet.json").write_text(json.dumps({"version": 4, "notes": [{
+(source / "quiet.json").write_text(json.dumps({"version": 5, "notes": [{
     "id": note, "title": "Image layout", "filename": f"{note}.xml", "parentId": None,
     "options": {"opened": 1},
 }], "trash": []}))

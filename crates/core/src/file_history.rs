@@ -78,8 +78,6 @@ impl Store {
         }
         let mut loaded = self.loaded.borrow_mut();
         let Some(previous) = loaded.get(id) else { return Ok(()) };
-        // A Markdown file's title is not in the file.
-        if self.is_markdown(id) { return Ok(()); }
         let mut expected = docxml::parse(previous)?;
         expected.title = crate::model::RichText::plain(title);
         let disk = std::fs::read_to_string(self.path(id))?;
@@ -102,7 +100,6 @@ impl Store {
             anyhow::ensure!(self.index_has(&c.id) == from.is_some(), "文件状态已改变，未执行撤销或重做：{}", c.id);
             if let Some(expected) = from {
                 let m = &self.index[&c.id];
-                anyhow::ensure!(!m.local(), "不能修改本机文件的位置");
                 if to.as_ref().is_none_or(|t| t.place() != expected.place()) {
                     anyhow::ensure!((&m.parent, m.order, m.root_order) == expected.place(), "文件位置已被其他操作改变，请先刷新");
                 }

@@ -131,7 +131,6 @@ impl Workspace {
 
     pub(crate) fn show_new_tab_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.batch = None;
-        self.create_menu = None;
         self.import_menu = None;
         self.place_menu = None;
         self.show_view(View::NewTab, cx);
@@ -251,7 +250,7 @@ impl Workspace {
                 div().id(SharedString::from(format!("new-tab-document-{id}"))).h(px(54.)).px(px(16.)).flex().items_center()
                     .border_t_1().border_color(list_line()).cursor_pointer().hover(row_hover)
                     .tip(&title, None)
-                    .child(crate::search::doc_icon_named(if e.meta.markdown { "doc-md" } else { "doc" }))
+                    .child(crate::search::doc_icon_named("doc"))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(16.)).line_height(px(24.)).child(ui_text(title)))
                     .when(e.meta.modified != 0, |d| d.child(div().ml(px(16.)).flex_none().text_size(px(13.)).text_color(Theme::text_caption())
                         .child(crate::ui::format_visit(e.meta.modified))))
@@ -350,7 +349,7 @@ impl Workspace {
         let live = self.editor.as_ref().filter(|_| self.current.as_deref() == Some(id) && !self.trash_document && self.preview.is_none())
             .map(|e| e.read(cx).core.doc.title.text.as_str());
         let title = live.or_else(|| meta.map(|e| e.title.as_str())).unwrap_or_default();
-        (display_title(title), if meta.is_some_and(|e| e.meta.markdown) { "doc-md" } else { "doc" })
+        (display_title(title), "doc")
     }
 }
 

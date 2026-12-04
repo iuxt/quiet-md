@@ -66,13 +66,13 @@ pub fn set_label(root: &Path, id: &str, name: &str, label: Option<&str>, trashed
     }
 }
 
-/// `<13-digit ms>-<8 hex>.xml|md`; the fixed-width stamp sorts by time.
+/// `<13-digit ms>-<8 hex>.xml`; the fixed-width stamp sorts by time.
 pub fn stamp(name: &str) -> Option<u64> { name.split_once('-')?.0.parse().ok() }
 
 fn safe_name(name: &str) -> bool {
     !name.contains('/') && !name.contains('\\') && !name.contains("..")
         && stamp(name).is_some()
-        && (name.ends_with(".xml") || name.ends_with(".md"))
+        && name.ends_with(".xml")
 }
 
 /// A label file moves and dies with its snapshot.
@@ -115,15 +115,15 @@ pub fn remove(root: &Path, id: &str, name: &str, trashed: bool) -> Result<()> {
 
 /// Save `previous` as one version and enforce retention.
 /// Returns whether a snapshot was created, even when retention trims another.
-pub fn snapshot(root: &Path, id: &str, ext: &str, previous: &str, ms: u64, limit: u32, force: bool) -> Result<bool> {
-    let created = write_snapshot(root, id, ext, previous, ms, force)?;
+pub fn snapshot(root: &Path, id: &str, previous: &str, ms: u64, limit: u32, force: bool) -> Result<bool> {
+    let created = write_snapshot(root, id, previous, ms, force)?;
     if let Some(version) = created.as_deref() { prune(root, id, version, limit); }
     Ok(created.is_some())
 }
 
 /// Save the previous body without evicting anything until the restore succeeds.
-pub(super) fn write_snapshot(root: &Path, id: &str, ext: &str, previous: &str, ms: u64, force: bool) -> Result<Option<String>> {
-    if previous.is_empty() || (ext != "xml" && ext != "md") { return Ok(None) }
+pub(super) fn write_snapshot(root: &Path, id: &str, previous: &str, ms: u64, force: bool) -> Result<Option<String>> {
+    if previous.is_empty() { return Ok(None) }
     if let Some(last) = list(root, id, false).first() {
         // The same text never adds a snapshot, forced or not: 保存当前版本
         // twice in a row leaves one row.
@@ -134,7 +134,7 @@ pub(super) fn write_snapshot(root: &Path, id: &str, ext: &str, previous: &str, m
     }
     let dir = history_root(root).join(id);
     std::fs::create_dir_all(&dir)?;
-    let name = format!("{ms:013}-{}.{ext}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let name = format!("{ms:013}-{}.xml", &uuid::Uuid::new_v4().to_string()[..8]);
     crate::store::write_atomic(&dir.join(&name), previous.as_bytes())?;
     Ok(Some(name))
 }
@@ -224,15 +224,15 @@ mod tests {
         let base = 1_700_000_000_000;
         for i in 0..25 {
             let text = format!("body {i}");
-            snapshot(&root, "a", "xml", &text, base + i * MIN_INTERVAL * 1000, 20, true).unwrap();
+            snapshot(&root, "a", &text, base + i * MIN_INTERVAL * 1000, 20, true).unwrap();
         }
         let v = list(&root, "a", false);
         assert_eq!(v.len(), 20);
         assert_eq!(read(&root, "a", &v[0].name, false).unwrap(), "body 24");
         assert_eq!(read(&root, "a", &v[19].name, false).unwrap(), "body 5");
         // Same text again: no new file, forced or not.
-        snapshot(&root, "a", "xml", "body 24", base + 25 * MIN_INTERVAL * 1000, 20, false).unwrap();
-        snapshot(&root, "a", "xml", "body 24", base + 26 * MIN_INTERVAL * 1000, 20, true).unwrap();
+        snapshot(&root, "a", "body 24", base + 25 * MIN_INTERVAL * 1000, 20, false).unwrap();
+        snapshot(&root, "a", "body 24", base + 26 * MIN_INTERVAL * 1000, 20, true).unwrap();
         assert_eq!(list(&root, "a", false).len(), 20);
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -241,10 +241,10 @@ mod tests {
     fn autosave_throttles_within_the_interval() {
         let root = lib();
         let ms = 1_700_000_000_000;
-        snapshot(&root, "a", "xml", "one", ms, 20, false).unwrap();
-        snapshot(&root, "a", "xml", "two", ms + 1_000, 20, false).unwrap();
+        snapshot(&root, "a", "one", ms, 20, false).unwrap();
+        snapshot(&root, "a", "two", ms + 1_000, 20, false).unwrap();
         assert_eq!(list(&root, "a", false).len(), 1);
-        snapshot(&root, "a", "xml", "three", ms + MIN_INTERVAL * 1000, 20, false).unwrap();
+        snapshot(&root, "a", "three", ms + MIN_INTERVAL * 1000, 20, false).unwrap();
         assert_eq!(list(&root, "a", false).len(), 2);
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn history_follows_the_document_through_the_trash() {
         let root = lib();
-        snapshot(&root, "a", "xml", "one", 1_700_000_000_000, 20, true).unwrap();
+        snapshot(&root, "a", "one", 1_700_000_000_000, 20, true).unwrap();
         move_to_trash(&root, "a");
         assert!(list(&root, "a", false).is_empty());
         assert_eq!(list(&root, "a", true).len(), 1);
@@ -276,7 +276,7 @@ mod tests {
     fn labels_stick_to_their_snapshot_and_leave_with_it() {
         let root = lib();
         let base = 1_700_000_000_000;
-        snapshot(&root, "a", "xml", "one", base, 2, true).unwrap();
+        snapshot(&root, "a", "one", base, 2, true).unwrap();
         let v = list(&root, "a", false);
         assert_eq!(v[0].label, None);
         set_label(&root, "a", &v[0].name, Some("投稿前"), false).unwrap();
@@ -288,8 +288,8 @@ mod tests {
         assert_eq!(list(&root, "a", false)[0].label, None);
         // Trimmed away: the label file goes with the snapshot.
         set_label(&root, "a", &v[0].name, Some("旧稿"), false).unwrap();
-        snapshot(&root, "a", "xml", "two", base + 1_000_000, 2, true).unwrap();
-        snapshot(&root, "a", "xml", "three", base + 2_000_000, 2, true).unwrap();
+        snapshot(&root, "a", "two", base + 1_000_000, 2, true).unwrap();
+        snapshot(&root, "a", "three", base + 2_000_000, 2, true).unwrap();
         let v = list(&root, "a", false);
         assert_eq!(v.len(), 2);
         assert!(v.iter().all(|v| v.label.is_none()), "the oldest snapshot took its label along");

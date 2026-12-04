@@ -126,8 +126,6 @@ pub fn wordmark(alpha: f32) -> Div {
 /// over the film, which keeps playing behind them.
 const HOLD: f32 = 2.9;
 const MARK_IN: (f32, f32) = (1.0, 1.8);
-/// Found folders shown before 再显示.
-const FOUND_SHOWN: usize = 4;
 
 /// The backdrop's pace: slow drift, so 30 frames a second is smooth enough.
 const FLOW_FPS: f32 = 30.;
@@ -195,95 +193,8 @@ fn arrive(since: f32, delay: f32, dur: f32) -> f32 {
     1. - (1. - p).powi(3)
 }
 
-// ---- where notes already are
-
-#[derive(Clone)]
-struct Found {
-    app: &'static str,
-    name: String,
-    path: PathBuf,
-    /// Markdown files inside.
-    count: usize,
-}
-
-/// Markdown files under `dir`, without hidden folders, up to a budget of entries.
-fn count_md(dir: &Path, depth: usize, budget: &mut usize) -> usize {
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
-    let mut n = 0;
-    for e in rd.flatten() {
-        if *budget == 0 { break }
-        *budget -= 1;
-        let name = e.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with('.') || name == "node_modules" { continue }
-        let Ok(ft) = e.file_type() else { continue };
-        if ft.is_dir() && depth > 0 { n += count_md(&e.path(), depth - 1, budget); }
-        else if ft.is_file() && crate::local_files::is_markdown_path(&e.path()) { n += 1; }
-    }
-    n
-}
-
-fn subdirs(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir).map(|rd| rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !e.file_name().to_string_lossy().starts_with('.')).map(|e| e.path()).collect()).unwrap_or_default()
-}
-
-/// Notes other apps keep on this computer, read only and off the main
-/// thread. Only an app's own places are looked at (never the user's other
-/// folders), and an app shows only when its place really holds notes.
-/// Only folders that already hold Markdown: apps that keep notes in their
-/// own format (Bear, Ulysses…) are not offered.
-fn discover(library: PathBuf) -> Vec<Found> {
-    let home = dirs::home_dir().unwrap_or_default();
-    let mobile = home.join("Library/Mobile Documents");
-    let mut candidates: Vec<(&'static str, PathBuf)> = vec![];
-    // Obsidian lists its vaults in obsidian.json (macOS, Windows and Linux alike), and keeps iCloud vaults in its container.
-    if let Some(cfg) = dirs::config_dir().and_then(|d| std::fs::read(d.join("obsidian/obsidian.json")).ok())
-        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&cfg)
-        && let Some(vaults) = v.get("vaults").and_then(|v| v.as_object()) {
-        for vault in vaults.values() {
-            if let Some(p) = vault.get("path").and_then(|p| p.as_str()) { candidates.push(("Obsidian", PathBuf::from(p))); }
-        }
-    }
-    for d in subdirs(&mobile.join("iCloud~md~obsidian/Documents")) { candidates.push(("Obsidian", d)); }
-    // Logseq names each graph's folder in ~/.logseq/graphs: `logseq_local_++Users++me++notes.transit`.
-    for g in std::fs::read_dir(home.join(".logseq/graphs")).into_iter().flatten().flatten() {
-        let name = g.file_name().to_string_lossy().into_owned();
-        if let Some(p) = name.strip_prefix("logseq_local_").and_then(|n| n.strip_suffix(".transit")) { candidates.push(("Logseq", PathBuf::from(p.replace("++", "/")))); }
-    }
-    for d in subdirs(&mobile.join("iCloud~com~logseq~logseq/Documents")) { candidates.push(("Logseq", d)); }
-    candidates.push(("iA Writer", mobile.join("27N4MQEA55~pro~writer/Documents")));
-    candidates.push(("Typora", mobile.join("iCloud~abnerworks~Typora/Documents")));
-    let mut out: Vec<Found> = vec![];
-    for (app, path) in candidates {
-        if !path.is_dir() || path.starts_with(&library) || library.starts_with(&path) { continue }
-        let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if out.iter().any(|f| std::fs::canonicalize(&f.path).unwrap_or_else(|_| f.path.clone()) == key) { continue }
-        let mut budget = 20_000;
-        let count = count_md(&path, 6, &mut budget);
-        if count == 0 { continue }
-        let name = found_name(app, &path, &mobile);
-        out.push(Found { app, name, path, count });
-    }
-    out.sort_by_key(|a| std::cmp::Reverse(a.count));
-    out
-}
-
-/// The name a found folder shows and is imported under: its own, except an
-/// app's iCloud folder, which is just "Documents" and goes by the app's name.
-fn found_name(app: &str, path: &Path, mobile: &Path) -> String {
-    if path.starts_with(mobile) && path.file_name().is_some_and(|n| n == "Documents") { return app.to_string() }
-    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
 /// A path as people know it: 文稿 › Quiet.md, iCloud 云盘 › Notes, Dropbox › …;
 /// deep ones keep their first and last two names.
-/// Where a found folder lives, in a few words: its app's iCloud container
-/// reads as iCloud 云盘, anything else as its short path.
-fn where_short(p: &Path) -> String {
-    let mobile = dirs::home_dir().unwrap_or_default().join("Library/Mobile Documents");
-    if p.starts_with(&mobile) { tr("iCloud 云盘", "iCloud Drive").to_string() } else { short_path(p) }
-}
-
 fn short_path(p: &Path) -> String {
     let home = dirs::home_dir().unwrap_or_default();
     let places: [(PathBuf, &str); 5] = [
@@ -344,25 +255,20 @@ pub struct Onboarding {
     recording: bool,
     hotkey_error: Option<&'static str>,
     picked: Vec<PathBuf>,
-    found: Option<Vec<Found>>,
-    /// 再显示 was pressed: every found folder is listed.
-    show_all: bool,
-    chosen: Vec<bool>,
     error: Option<String>,
     scripted: bool,
-    incoming: Option<crate::local_files::Incoming>,
     /// 导入并开始 is copying notes in (on a background thread); since when.
     importing: Option<Instant>,
     _ticker: Task<()>,
 }
 
-pub fn open(scripted: bool, incoming: crate::local_files::Incoming, cx: &mut App) {
+pub fn open(scripted: bool, cx: &mut App) {
     PENDING.store(true, Ordering::Relaxed);
     crate::shortcuts::init(cx);
     let options = crate::main_window_options(scripted, None, cx);
     cx.open_window(options, |window, cx| {
         crate::devtools::start(window, cx);
-        cx.new(|cx| Onboarding::new(scripted, incoming, false, window, cx))
+        cx.new(|cx| Onboarding::new(scripted, false, window, cx))
     }).expect("open window");
 }
 
@@ -373,9 +279,9 @@ impl EventEmitter<Done> for Onboarding {}
 impl Onboarding {
     /// ⌘⌥⇧O and Settings › About › Onboarding: the pages again, laid over a
     /// main window. Only the shortcut is applied; the library stays as it is.
-    pub(crate) fn replay(window: &mut Window, cx: &mut Context<Self>) -> Self { Self::new(false, Default::default(), true, window, cx) }
+    pub(crate) fn replay(window: &mut Window, cx: &mut Context<Self>) -> Self { Self::new(false, true, window, cx) }
 
-    fn new(scripted: bool, incoming: crate::local_files::Incoming, replay: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(scripted: bool, replay: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
         let fps = FLOW_FPS;
@@ -384,11 +290,6 @@ impl Onboarding {
             if this.update(cx, |_, cx| cx.notify()).is_err() { break }
         });
         let root = crate::store::Store::root_dir();
-        let lib = root.clone();
-        cx.spawn(async move |this, cx| {
-            let found = cx.background_executor().spawn(async move { discover(lib) }).await;
-            let _ = this.update(cx, |w, cx| { w.chosen = vec![true; found.len()]; w.found = Some(found); cx.notify(); });
-        }).detach();
         let now = Instant::now();
         let cut_at = now + Duration::from_secs_f32(HOLD);
         Onboarding {
@@ -396,7 +297,7 @@ impl Onboarding {
             film: film::decode(), film_tex: None, opened: now, cut_at, replay, page_at: cut_at, page: Page::Setup, root,
             lang: crate::settings::prefs().lang(), lang_menu: None, lang_anchor: Default::default(),
             hotkey: crate::shortcuts::global_key(), recording: false, hotkey_error: None,
-            picked: vec![], found: None, show_all: false, chosen: vec![], error: None, scripted, incoming: Some(incoming), importing: None, _ticker: ticker,
+            picked: vec![], error: None, scripted, importing: None, _ticker: ticker,
         }
     }
 
@@ -425,7 +326,6 @@ impl Onboarding {
     /// 跳过: the defaults, nothing imported.
     fn skip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picked.clear();
-        self.chosen.iter_mut().for_each(|c| *c = false);
         self.finish(window, cx);
     }
 
@@ -501,15 +401,6 @@ impl Onboarding {
         cx.notify();
     }
 
-    /// Each folder to import, and the name it takes in the library.
-    fn imports(&self) -> Vec<(PathBuf, Option<String>)> {
-        let mut out: Vec<_> = self.picked.iter().map(|p| (p.clone(), None)).collect();
-        if let Some(found) = &self.found {
-            out.extend(found.iter().zip(&self.chosen).filter(|(_, on)| **on).map(|(f, _)| (f.path.clone(), Some(f.name.clone()))));
-        }
-        out
-    }
-
     /// 开始使用: settle the library, then hand over to the main window.
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.importing.is_some() { return }
@@ -531,9 +422,9 @@ impl Onboarding {
         crate::settings::apply_appearance(&crate::settings::prefs().appearance);
         crate::settings::sync_dark(cx);
         crate::themes::load(&crate::settings::prefs().theme_id(), false, || cx.text_system().all_font_names());
-        let imports = self.imports();
-        if imports.is_empty() { return self.hand_over(None, window, cx); }
-        // Copy the notes in before the main window opens, off the main thread,
+        if self.picked.is_empty() { return self.hand_over(None, window, cx); }
+        let imports = self.picked.clone();
+        // Copy the selected folders in before the main window opens, off the main thread,
         // so the button's spinner keeps moving.
         self.importing = Some(Instant::now());
         cx.notify();
@@ -548,7 +439,7 @@ impl Onboarding {
     fn hand_over(&mut self, import_error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self._ticker = Task::ready(());
         if let Some((_, t)) = self.film_tex.take() { let _ = window.drop_image(t); }
-        let ws = crate::start(self.scripted, Some(window), self.incoming.take().unwrap_or_default(), cx);
+        let ws = crate::start(self.scripted, Some(window), cx);
         let hotkey_error = (cfg!(target_os = "macos") && self.hotkey != crate::shortcuts::global_key())
             .then(|| crate::shortcuts::set_global(&self.hotkey, cx).err()).flatten().map(|e| e.to_string());
         if let Some(e) = hotkey_error.or(import_error) && let Some(ws) = ws {
@@ -644,42 +535,13 @@ impl Onboarding {
             pick_rows.push(row(short_path(p), None, soft_button(("onb-unpick", i), tr("移除", "Remove"))
                 .on_click(cx.listener(move |w, _, _, cx| { if i < w.picked.len() { w.picked.remove(i); } cx.notify(); }))).into_any_element());
         }
-        // Folders other apps keep notes in; nothing at all while looking or
-        // when there are none. A long list shows its first few until 再显示.
         let over = self.film.is_some();
-        let found = self.found.as_ref().filter(|f| !f.is_empty()).map(|found| {
-            let shown = if self.show_all || found.len() <= FOUND_SHOWN + 1 { found.len() } else { FOUND_SHOWN };
-            let mut rows: Vec<AnyElement> = found.iter().take(shown).enumerate().map(|(i, f)| {
-                let on = self.chosen.get(i).copied().unwrap_or(false);
-                let title = if f.app == "Markdown" || f.name == f.app { f.name.clone() } else { format!("{} · {}", f.app, f.name) };
-                let desc = crate::localized_format!("{} · {} 篇 Markdown", "{} · {} Markdown files", where_short(&f.path), f.count);
-                div().id(("onb-found", i)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
-                    .on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.chosen.get_mut(i) { *c = !*c; } cx.notify(); }))
-                    .child(row(title, Some(desc.into()), tick(on))).into_any_element()
-            }).collect();
-            if shown < found.len() {
-                let more = crate::localized_format!("再显示 {} 处", "Show {} more", found.len() - shown);
-                rows.push(div().id("onb-more").h(px(40.)).px(px(16.)).flex().items_center().cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
-                    .text_size(px(13.)).text_color(Theme::text_caption()).child(more)
-                    .on_click(cx.listener(|w, _, _, cx| { w.show_all = true; cx.notify(); })).into_any_element());
-            }
-            // 全选 when more than one can be ticked.
-            let can: Vec<usize> = (0..found.len()).collect();
-            let all = !can.is_empty() && can.iter().all(|&i| self.chosen.get(i).copied().unwrap_or(false));
-            let head = div().w_full().px(px(4.)).flex().items_center().justify_between()
-                .child(lifted(over, 12., 16., false, true, crate::localized_format!("在这台电脑上找到 {} 处笔记", "Notes found on this computer ({})", found.len())))
-                .when(can.len() > 1, |d| d.child(soft_button("onb-all", if all { tr("全不选", "Select none") } else { tr("全选", "Select all") })
-                    .when(over, |b| b.bg(hsla(0., 0., 0., 0.28)).text_color(gpui::white()).hover(|s| s.bg(hsla(0., 0., 0., 0.4))))
-                    .on_click(cx.listener(move |w, _, _, cx| { for &i in &can { if let Some(c) = w.chosen.get_mut(i) { *c = !all; } } cx.notify(); }))));
-            (head, rows)
-        });
         let a = arrive(since, 0., 0.7);
         // Auto margins centre it while it fits; taller, it starts at the top and scrolls.
         div().id("onb-scroll").size_full().overflow_y_scroll().flex().flex_col().items_center().px(px(48.)).pt(px(56.)).pb(px(88.))
             .child(div().my_auto().flex_none().w_full().max_w(px(560.)).flex().flex_col().gap(px(24.)).opacity(a).relative().top(px(10. * (1. - a)))
                 .child(heading(over, tr("带上已有的笔记", "Bring your notes"), tr("导入的是副本，原来的文件不会被改动。也可以跳过，以后从菜单导入。", "Imports are copies; your files stay as they are. You can skip this and import later.")))
-                .child(sheet(None, pick_rows))
-                .children(found.map(|(head, rows)| sheet(Some(head.into_any_element()), rows)))
+                .child(sheet(pick_rows))
                 .children(self.error.clone().map(|e| note_owned(e, true))))
             .into_any_element()
     }
@@ -687,8 +549,7 @@ impl Onboarding {
     /// The frame every page shares: 跳过 top right, 上一步 bottom left, the
     /// step marks in the middle, the main button bottom right.
     fn chrome(&self, cx: &mut Context<Self>) -> Div {
-        let n = self.imports().len();
-        let label = match self.page { Page::Setup => tr("下一步", "Next"), Page::Import if n == 0 => tr("开始使用", "Get started"), Page::Import => tr("导入并开始", "Import and start") };
+        let label = match self.page { Page::Setup => tr("下一步", "Next"), Page::Import if self.picked.is_empty() => tr("开始使用", "Get started"), Page::Import => tr("导入并开始", "Import and start") };
         let over = self.film.is_some();
         let mark = |on: bool| div().w(px(20.)).h(px(3.)).rounded(px(2.)).bg(match (over, on) {
             (true, true) => gpui::white(), (true, false) => hsla(0., 0., 1., 0.4), (false, true) => Theme::text(), (false, false) => Theme::fill_hover_strong(),
@@ -713,14 +574,13 @@ impl Onboarding {
 
 /// Copy each folder into the library (one write for all of them); what went
 /// wrong, for a toast in the main window.
-fn import_all(dirs: &[(PathBuf, Option<String>)]) -> Option<String> {
+fn import_all(dirs: &[PathBuf]) -> Option<String> {
     let mut store = match crate::store::Store::open() { Ok(s) => s, Err(e) => return Some(e.to_string()) };
     let (mut failed, batch) = (0, store.begin_batch().is_ok());
-    for (dir, name) in dirs {
+    for dir in dirs {
         match crate::transfer::scan_folder(dir, 0) {
             Some(t) if t.files > crate::transfer::IMPORT_FOLDER_LIMIT => failed += t.files,
-            Some(mut t) => {
-                if let Some(n) = name { t.name = n.clone(); }
+            Some(t) => {
                 crate::transfer::import_tree(&mut store, &t, None, &mut failed);
             }
             None => {}
@@ -758,14 +618,6 @@ fn lifted(over: bool, size: f32, line: f32, title: bool, soft: bool, text: impl 
     d.child(word(gpui::white()).relative())
 }
 
-/// A tick box in the pages' one dark colour, no outline.
-fn tick(on: bool) -> Div {
-    div().size(px(18.)).flex_none().flex().items_center().justify_center().rounded(px(5.))
-        .bg(if on { Theme::text() } else { Theme::fill_hover_strong() })
-        .when(on, |d| d.child(ui::icon("todo-check", 12., Theme::bg_body())))
-}
-
-/// One row of a group: title and description on the left, a control on the right.
 /// Keep `lang` in the library's preferences (a replay's, or the new one's).
 fn save_lang(lang: crate::settings::Lang) {
     let mut p = crate::settings::prefs();
@@ -774,6 +626,7 @@ fn save_lang(lang: crate::settings::Lang) {
     if let Err(e) = crate::settings::save(&p) { log::warn!("onboarding: language not saved: {e:#}"); }
 }
 
+/// One row of a group: title and description on the left, a control on the right.
 fn row(title: impl Into<SharedString>, desc: Option<SharedString>, control: impl IntoElement) -> Div {
     div().w_full().min_h(px(48.)).px(px(16.)).py(px(10.)).flex().items_center().justify_between().gap(px(16.))
         .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
@@ -791,12 +644,10 @@ fn card(a: f32) -> Div {
 }
 
 /// Rows on one borderless card, divided by hairlines (the import page).
-fn sheet(head: Option<AnyElement>, rows: Vec<AnyElement>) -> Div {
+fn sheet(rows: Vec<AnyElement>) -> Div {
     let n = rows.len();
-    div().w_full().flex().flex_col().gap(px(8.))
-        .children(head)
-        .child(div().w_full().flex().flex_col().rounded(px(16.)).overflow_hidden().bg(theme::raised(Theme::bg_body())).shadow(theme::shadow_card())
-            .children(rows.into_iter().enumerate().map(move |(i, r)| div().w_full().when(i + 1 < n, |d| d.border_b_1().border_color(ui::list_line())).child(r))))
+    div().w_full().flex().flex_col().rounded(px(16.)).overflow_hidden().bg(theme::raised(Theme::bg_body())).shadow(theme::shadow_card())
+        .children(rows.into_iter().enumerate().map(move |(i, r)| div().w_full().when(i + 1 < n, |d| d.border_b_1().border_color(ui::list_line())).child(r)))
 }
 
 fn card_icon(name: &str) -> Div {
@@ -865,20 +716,5 @@ impl Render for Onboarding {
             // The film alone: a click anywhere brings the pages now.
             .when(film_up, |d| d.child(div().id("onb-cut").absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, cx.listener(|w, _, _, cx| { w.cut(cx); }))))
             .when(mark > 0., |d| d.child(film::wordmark(mark)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::found_name;
-    use std::path::Path;
-
-    #[test]
-    fn icloud_app_folders_go_by_the_app() {
-        let m = Path::new("/Users/me/Library/Mobile Documents");
-        assert_eq!(found_name("iA Writer", &m.join("27N4MQEA55~pro~writer/Documents"), m), "iA Writer");
-        assert_eq!(found_name("Typora", &m.join("iCloud~abnerworks~Typora/Documents"), m), "Typora");
-        assert_eq!(found_name("Obsidian", &m.join("iCloud~md~obsidian/Documents/Thesis"), m), "Thesis");
-        assert_eq!(found_name("Obsidian", Path::new("/Users/me/Documents"), m), "Documents");
     }
 }

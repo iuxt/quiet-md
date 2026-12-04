@@ -228,7 +228,7 @@ impl LibraryRepo {
         let removed_asset = previous.keys().any(|path| is_asset_path(path) && !files.contains_key(path));
         for (path, &oid) in files.iter().filter(|(path, _)| path.starts_with("Notes/")) {
             if previous.get(path) == Some(&oid) && !removed_asset { continue }
-            let refs = self.note_assets(path, oid)?;
+            let refs = self.note_assets(oid)?;
             let id = Path::new(path).file_stem().and_then(|name| name.to_str()).unwrap_or_default();
             for asset in refs {
                 ensure!(crate::store::explicit_owner(&asset) == Some(id), "文章引用的库内资源不属于该文档：{path} → {asset}");
@@ -238,28 +238,19 @@ impl LibraryRepo {
         Ok(())
     }
 
-    fn note_assets(&self, path: &str, oid: Oid) -> Result<BTreeSet<String>> {
+    fn note_assets(&self, oid: Oid) -> Result<BTreeSet<String>> {
         let blob = self.repo.find_blob(oid)?;
         let text = std::str::from_utf8(blob.content())?;
-        let markdown = path.ends_with(".md");
-        let doc = if markdown {
-            let (_, body) = crate::markdown::front_matter(text.trim_start_matches('\u{feff}'));
-            let blocks = crate::paste::markdown_to_blocks(body, crate::paste::Off { file: true, alt: true, local_links: true, ..Default::default() });
-            crate::model::Document { blocks, ..Default::default() }
-        } else { crate::docxml::parse(text)? };
-        let mut sources = doc.asset_sources();
+        let doc = crate::docxml::parse(text)?;
+        let mut sources = doc.asset_sources_with_links(true, |link| {
+            crate::markdown::percent_decode(link.split(['#', '?']).next().unwrap_or_default())
+        });
         sources.extend(doc.cover.iter().map(|cover| cover.src.clone()));
-        if markdown {
-            doc.for_each_block(|block| sources.extend(block.text.runs.iter().filter_map(|run| run.marks.link.clone())));
-        }
         Ok(sources.into_iter().filter_map(|src| {
-            let src = if markdown { crate::markdown::percent_decode(src.split(['#', '?']).next().unwrap_or_default()) } else { src };
             let raw = Path::new(src.strip_prefix("file://").unwrap_or(&src));
-            let from = if markdown { NOTES } else { "" };
             if let Ok(rel) = raw.strip_prefix(&self.root) { return crate::store::relative_asset_path(&rel.to_string_lossy()); }
             if let Some(asset) = crate::store::absolute_asset_suffix(&src) { return Some(asset); }
-            crate::store::resolve_path(from, &src).and_then(|path| crate::store::relative_asset_path(&path))
-                .or_else(|| crate::store::relative_asset_path(&src))
+            crate::store::relative_asset_path(&src)
         }).collect())
     }
 
@@ -268,7 +259,7 @@ impl LibraryRepo {
         for (staged, from, to) in [(true, before, index), (false, Some(index), after)] {
             for delta in self.repo.diff_tree_to_tree(from, Some(to), None)?.deltas() {
                 let path = delta.new_file().path().or_else(|| delta.old_file().path()).context("Git 变更缺少路径")?.to_string_lossy().into_owned();
-                let blank_only = !is_asset_path(&path) && !is_xml_note(&path) && self.blank_line_delta(&path, &delta)?;
+                let blank_only = !is_asset_path(&path) && !is_xml_note(&path) && self.blank_line_delta(&delta)?;
                 let change = changes.entry(path.clone()).or_insert(Change { path, document: None, kind: 'M', staged: false, unstaged: false, auto_restore: true });
                 change.auto_restore &= blank_only;
                 change.kind = match delta.status() { git2::Delta::Added => 'A', git2::Delta::Deleted => 'D', _ => 'M' };
@@ -293,26 +284,13 @@ impl LibraryRepo {
         Ok(original.id() == id || crate::diff::same_xml_document(original.content(), self.repo.find_blob(id)?.content()))
     }
 
-    fn blank_line_delta(&self, path: &str, delta: &git2::DiffDelta<'_>) -> Result<bool> {
+    fn blank_line_delta(&self, delta: &git2::DiffDelta<'_>) -> Result<bool> {
         let (old, new) = (delta.old_file(), delta.new_file());
         if delta.status() != git2::Delta::Modified
             || !matches!((old.mode(), new.mode()), (git2::FileMode::Blob, git2::FileMode::Blob)) { return Ok(false) }
         let old = self.repo.find_blob(old.id())?; let new = self.repo.find_blob(new.id())?;
         let (Ok(old), Ok(new)) = (std::str::from_utf8(old.content()), std::str::from_utf8(new.content())) else { return Ok(false) };
         if old.contains('\0') || new.contains('\0') { return Ok(false) }
-        if path.ends_with(".md") {
-            // Interior blank lines can change Markdown structure or literal code.
-            fn skip_leading_blank_lines(text: &str) -> &str {
-                let prefix: usize = text.split_inclusive('\n')
-                    .take_while(|line| line.trim_end_matches(['\r', '\n']).bytes().all(|b| matches!(b, b' ' | b'\t')))
-                    .map(str::len).sum();
-                &text[prefix..]
-            }
-            let has_bom = |s: &str| s.starts_with('\u{feff}');
-            return Ok(skip_leading_blank_lines(old) == skip_leading_blank_lines(new)
-                && has_bom(old) == has_bom(new)
-                && crate::markdown::front_matter(old).0 == crate::markdown::front_matter(new).0);
-        }
         // Keep the exact bytes of nonblank lines, including their line endings.
         fn nonblank(text: &str) -> impl Iterator<Item = &str> {
             text.split_inclusive('\n').filter(|line| !crate::diff::is_blank_line(line))
@@ -811,7 +789,7 @@ fn validate_tree(repo: &Repository, files: &BTreeMap<String, Oid>) -> Result<()>
         let blob = repo.find_blob(*oid)?;
         ensure!(blob.size() as u64 <= crate::store::EXPORT_FILE_LIMIT, "远端文章过大");
         let text = std::str::from_utf8(blob.content()).context("远端文章不是 UTF-8")?;
-        if path.ends_with(".xml") { crate::docxml::parse(text).context("远端 DocxXML 文章无效")?; }
+        crate::docxml::parse(text).context("远端 DocxXML 文章无效")?;
     }
     Ok(())
 }

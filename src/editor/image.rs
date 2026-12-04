@@ -901,7 +901,7 @@ impl R<'_> {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
-                    if !e.read_only && !e.markdown && ev.click_count == 1 && !ev.modifiers.shift && e.img.crop.is_none() {
+                    if !e.read_only && ev.click_count == 1 && !ev.modifiers.shift && e.img.crop.is_none() {
                         cx.stop_propagation();
                         window.prevent_default();
                         let open = e.image_active(id, e.focus.is_focused(window)).then_some(id);
@@ -2283,7 +2283,7 @@ pub(super) fn store_image(id: &str, bytes: &[u8], ext: &str) -> Result<String, &
 
 /// `store_image`; an image with a `name` (a picked or dropped file) is kept
 /// as `<8 hex>-<name>.<ext>`, so its name survives in the library and in the
-/// copy beside a Markdown file. A pasted one is just `<uuid>.<ext>`.
+/// attachment name. A pasted image is just `<uuid>.<ext>`.
 fn store_image_named(id: &str, bytes: &[u8], ext: &str, name: Option<&str>) -> Result<String, &'static str> {
     let ext = ext.to_ascii_lowercase();
     if !FORMATS.contains(&ext.as_str()) {

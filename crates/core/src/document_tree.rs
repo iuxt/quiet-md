@@ -18,7 +18,7 @@ impl Store {
     /// Independent handle for background tree writes; begin_write reloads under the library lock.
     pub fn tree_writer(&self) -> Self {
         Self { file_changes: vec![], root: self.root.clone(), index: self.index.clone(), trash: self.trash.clone(), manifest: self.manifest.clone(), manifest_cache: Default::default(),
-            loaded: Default::default(), loaded_titles: Default::default(), copied: Default::default(), parsed: HashMap::new(), parsed_disk: self.parsed_disk.clone(), warnings: vec![], batch: Default::default() }
+            loaded: Default::default(), loaded_titles: Default::default(), parsed: HashMap::new(), parsed_disk: self.parsed_disk.clone(), warnings: vec![], batch: Default::default() }
     }
 
     /// Adopt a completed worker's tree and parse cache, keeping open editors'
@@ -32,7 +32,6 @@ impl Store {
         self.warnings.extend(writer.warnings);
         self.loaded.get_mut().retain(|id, _| self.index.contains_key(id));
         self.loaded_titles.get_mut().retain(|id, _| self.index.contains_key(id));
-        self.copied.get_mut().retain(|id, _| self.index.contains_key(id));
     }
 
     pub fn take_warnings(&mut self) -> Vec<String> { std::mem::take(&mut self.warnings) }
@@ -42,7 +41,7 @@ impl Store {
         let mut p = parent;
         while let Some(key) = p {
             anyhow::ensure!(Some(key) != id && seen.insert(key), "不能移动到自身或子文档中");
-            let m = self.index.get(key).filter(|m| !m.local()).ok_or_else(|| anyhow::anyhow!("目标文档不存在"))?;
+            let m = self.index.get(key).ok_or_else(|| anyhow::anyhow!("目标文档不存在"))?;
             p = m.parent.as_deref();
         }
         Ok(())
@@ -54,7 +53,7 @@ impl Store {
         let initialized = settings.home_manual_initialized;
         let previous = self.index.clone();
         let mut groups: HashMap<Option<String>, Vec<String>> = HashMap::new();
-        for (id, m) in self.index.iter().filter(|(_, m)| !m.local()) { groups.entry(m.parent.clone()).or_default().push(id.clone()); }
+        for (id, m) in self.index.iter() { groups.entry(m.parent.clone()).or_default().push(id.clone()); }
         let mut changed = false;
         // Freeze the order the sidebar shows (`Meta::place`): pages not yet placed
         // keep their spot at the top instead of dropping to the end.
@@ -78,13 +77,13 @@ impl Store {
     /// Persist one drop atomically; neither document content nor timestamps change.
     pub fn move_in_tree(&mut self, id: &str, parent: Option<&str>, before: Option<&str>) -> Result<()> {
         let _lock = self.begin_write()?;
-        anyhow::ensure!(self.index.get(id).is_some_and(|m| !m.local()) && self.index_has(id), "文档不存在");
+        anyhow::ensure!(self.index_has(id), "文档不存在");
         self.validate_parent(Some(id), parent)?;
         if let Some(anchor) = before {
-            anyhow::ensure!(self.index.get(anchor).is_some_and(|m| m.parent.as_deref() == parent) && self.index.get(anchor).is_some_and(|m| !m.local()) && self.index_has(anchor), "目标位置已改变，请重试");
+            anyhow::ensure!(self.index.get(anchor).is_some_and(|m| m.parent.as_deref() == parent) && self.index_has(anchor), "目标位置已改变，请重试");
             if anchor == id { return Ok(()); }
         }
-        let mut siblings: Vec<String> = self.index.iter().filter(|(k, m)| m.parent.as_deref() == parent && !m.local() && self.index_has(k)).map(|(k, _)| k.clone()).collect();
+        let mut siblings: Vec<String> = self.index.iter().filter(|(k, m)| m.parent.as_deref() == parent && self.index_has(k)).map(|(k, _)| k.clone()).collect();
         // The sidebar's order (`Meta::place`, ties by id), so the numbers written
         // here match the order the drop was made in.
         siblings.sort_by(|ka, kb| (self.index[ka].place(), ka).cmp(&(self.index[kb].place(), kb)));

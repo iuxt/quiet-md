@@ -2,9 +2,8 @@
 Type=Application
 Name=Quiet.md
 Comment=Local notes
-Exec=quiet_md %F
+Exec=quiet_md
 Icon=com.s1dashu.quietmd
 Terminal=false
 Categories=Office;TextEditor;
-MimeType=text/markdown;text/x-markdown;
 StartupWMClass=com.s1dashu.quietmd

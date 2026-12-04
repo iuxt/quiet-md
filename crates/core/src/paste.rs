@@ -750,17 +750,7 @@ fn table(n: &Handle, ctx: &Ctx) -> Option<Block> {
 pub fn markdown_to_blocks(text: &str, off: Off) -> Vec<Block> {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
-    md_blocks(&lines, off, None)
-}
-
-/// `markdown_to_blocks`, and the lines (`[start, end)` of `text` split at
-/// `\n`, CRs removed) each top-level block was read from.
-pub fn markdown_to_blocks_with_lines(text: &str, off: Off) -> (Vec<Block>, Vec<(usize, usize)>) {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
-    let mut spans = vec![];
-    let blocks = md_blocks(&lines, off, Some(&mut spans));
-    (blocks, spans)
+    md_blocks(&lines, off)
 }
 
 /// Inline rules only (pasting into a non-empty block): one block per line,
@@ -957,17 +947,12 @@ fn todo_prefix(s: &str) -> Option<(bool, &str)> {
     None
 }
 
-fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)>>) -> Vec<Block> {
+fn md_blocks(lines: &[&str], off: Off) -> Vec<Block> {
     let mut out: Vec<Block> = vec![];
     let mut i = 0;
     // Ordered items continue the previous item's numbering.
     let mut last_list = false;
-    // Each pass adds at most one block: (blocks, line) when the pass began.
-    let mut mark = (0, 0);
-    loop {
-        if let Some(s) = spans.as_deref_mut() && out.len() > mark.0 { s.push((mark.1, i)); }
-        mark = (out.len(), i);
-        if i >= lines.len() { break; }
+    while i < lines.len() {
         let line = lines[i];
         // Blank lines are empty paragraphs (none before the first block).
         if line.trim().is_empty() {
@@ -1040,7 +1025,7 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
                     }
                 },
             };
-            out.push(Block::new(kind, md_inline_with_links(text.trim(), off.local_links)).with_children(md_blocks(&sub, off, None)));
+            out.push(Block::new(kind, md_inline_with_links(text.trim(), off.local_links)).with_children(md_blocks(&sub, off)));
             last_list = true;
             i = j;
             continue;
@@ -1074,7 +1059,7 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
             }
             // Not in a Markdown file edited as itself: saving would rewrite `[!NOTE]`.
             if let Some(b) = (!off.alt).then(|| md_callout(&sub, off)).flatten() { out.push(b); continue; }
-            let kids = md_blocks(&sub, Off { quote: true, ..off }, None);
+            let kids = md_blocks(&sub, Off { quote: true, ..off });
             if !kids.is_empty() {
                 out.push(Block::new(BlockKind::Quote, RichText::default()).with_children(kids));
             }
@@ -1143,7 +1128,7 @@ fn md_callout(lines: &[&str], off: Off) -> Option<Block> {
         rest[0] = body;
         (e.to_string(), "orange", None, rest)
     };
-    let mut kids = md_blocks(&rest, Off { quote: true, ..off }, None);
+    let mut kids = md_blocks(&rest, Off { quote: true, ..off });
     if let Some(t) = title { kids.insert(0, Block::new(BlockKind::Text, md_inline(&format!("**{t}**")))); }
     if kids.is_empty() { kids.push(Block::text("")); }
     let kind = BlockKind::Callout { emoji, bg: Some(ColorName(format!("light-{hue}"))), border: Some(ColorName(hue.into())), text_color: None };

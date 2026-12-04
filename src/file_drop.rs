@@ -204,7 +204,7 @@ impl FileDrop {
         let (mut md, mut xml, mut dirs, mut other) = (0, 0, 0, 0);
         for p in &paths {
             if p.is_dir() { dirs += 1; }
-            else if crate::local_files::is_markdown_path(p) { md += 1; }
+            else if crate::transfer::is_markdown_path(p) { md += 1; }
             else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml")) { xml += 1; }
             else { other += 1; }
         }
@@ -289,7 +289,7 @@ impl Workspace {
         d.land.to = 1.;
         d.dip.v += 5.5;
         let (dirs, files): (Vec<_>, Vec<_>) = d.paths.iter().cloned().partition(|p| p.is_dir());
-        let files: Vec<_> = files.into_iter().filter(|p| crate::local_files::is_markdown_path(p) || p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml"))).collect();
+        let files: Vec<_> = files.into_iter().filter(|p| crate::transfer::is_markdown_path(p) || p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml"))).collect();
         let paths: Vec<_> = files.into_iter().chain(dirs).collect();
         self.import_paths(&paths, target, false, window, cx);
         cx.notify();
@@ -364,7 +364,7 @@ impl Workspace {
         let pose = Pose { w, h, lift, open: o, yl: 0.49 * h + lean, yr: 0.54 * h + lean, inset: -(3. * o + 7. * m), papers };
         let tag = d.tag();
         // The front paper's name: the first file of the kind it shows.
-        let first = d.paths.iter().find(|p| match tag { Some("MD") => crate::local_files::is_markdown_path(p), Some(_) => p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml")), None => p.is_dir() })
+        let first = d.paths.iter().find(|p| match tag { Some("MD") => crate::transfer::is_markdown_path(p), Some(_) => p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml")), None => p.is_dir() })
             .or(d.paths.first()).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let summary = d.summary();
         let record = d.zone.clone();

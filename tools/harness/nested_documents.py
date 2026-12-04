@@ -1,4 +1,4 @@
-"""Edit a parent note and work with its child documents in a version 4 library."""
+"""Edit a parent note and work with its child documents in a version 5 library."""
 import json
 import os
 from pathlib import Path
@@ -22,7 +22,7 @@ body = "<title>Stored body title</title>\n<p>Original body.</p>\n"
 }))
 (source / f"Notes/{folder}.xml").write_text("<title>Projects</title>\n<p></p>\n")
 (source / f"Notes/{child}.xml").write_text("<title>Archive</title>\n<p></p>\n")
-(source / "quiet.json").write_text(json.dumps({"version": 4, "notes": [
+(source / "quiet.json").write_text(json.dumps({"version": 5, "notes": [
     {"id": folder, "title": "Projects", "filename": f"{folder}.xml", "parentId": None, "options": {"root_order": 1}},
     {"id": child, "title": "Archive", "filename": f"{child}.xml", "parentId": folder, "options": {"order": 1}},
     {"id": note, "title": "Planning", "filename": f"{note}.xml", "parentId": folder, "options": {"order": 2}},
@@ -67,7 +67,7 @@ shot created
 """)
 lib = run / "lib"
 manifest = json.loads((lib / "quiet.json").read_text())
-assert manifest["version"] == 4 and "folders" not in manifest, manifest
+assert manifest["version"] == 5 and "folders" not in manifest, manifest
 notes = {n["id"]: n for n in manifest["notes"]}
 assert notes[folder]["title"] == "Projects", notes
 assert "Project parent body" in (lib / f"Notes/{folder}.xml").read_text()
@@ -86,7 +86,7 @@ deleted_run = run_steps("deleted-branch", lib, """resize 1200 900
 wait 900
 rclick 95 165
 wait 350
-click 149 530
+click 149 562
 wait 350
 shot confirm-descendants
 click 742 490
@@ -115,4 +115,4 @@ restored = json.loads((restored_lib / "quiet.json").read_text())
 assert not restored["trash"] and {n["id"]: n for n in restored["notes"]} == notes, restored
 for n in notes.values():
     assert (restored_lib / "Notes" / n["filename"]).read_bytes() == (lib / "Notes" / n["filename"]).read_bytes()
-print(f"Nested documents migration, editing, moving, creation, deletion and restoration verified: {work}")
+print(f"Nested document editing, moving, creation, deletion and restoration verified: {work}")

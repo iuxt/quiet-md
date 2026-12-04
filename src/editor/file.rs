@@ -67,7 +67,7 @@ pub fn kind_of(name: &str) -> Kind {
 /// What 预览视图 can show: a first page / frame, or the audio player for
 /// the formats AVFoundation plays.
 fn preview_of(name: &str) -> Option<Kind> {
-    if crate::markdown::is_excalidraw_path(Path::new(name)) { return None; }
+    if crate::transfer::is_markdown_path(Path::new(name)) { return None; }
     let k = kind_of(name);
     let ext = ext_of(name);
     match k {
@@ -643,6 +643,7 @@ impl Editor {
     pub(super) fn open_file(&mut self, p: Option<&Path>, cx: &mut Context<Self>) {
         match p.filter(|p| p.is_file()) {
             Some(p) if crate::markdown::is_drawing_file(p) => self.toast(crate::settings::tr("请在文档中嵌入 Excalidraw 画板", "Embed the Excalidraw drawing in a document"), cx),
+            Some(p) if crate::transfer::is_markdown_path(p) => self.toast(crate::settings::tr("此文件不支持预览", "This file can’t be previewed"), cx),
             Some(p) => quick_look(p),
             None => self.toast(crate::settings::text("文件不存在"), cx),
         }
@@ -945,7 +946,7 @@ impl Editor {
     /// Copies `paths` into the library off the main thread, then inserts
     /// them at `target` (or the caret).
     pub(super) fn import_files(&mut self, paths: Vec<PathBuf>, target: Option<(BlockId, DropPlace)>, window: &mut Window, cx: &mut Context<Self>) {
-        let drawing_allowed = !self.markdown && !self.read_only;
+        let drawing_allowed = !self.read_only;
         let root = Store::root_dir();
         let id = self.document_id.clone();
         let task = cx.background_executor().spawn(async move {
@@ -1124,6 +1125,9 @@ mod tests {
         assert!(previewable("录音.m4a"));
         assert!(!previewable("clip.ogg"));
         assert!(!previewable("archive.zip"));
+        assert!(!previewable("notes.MD"));
+        assert!(!previewable("notes.markdown"));
+        assert!(!previewable("notes.mdown"));
         assert_eq!(clock(75.4), "01:15");
     }
 }

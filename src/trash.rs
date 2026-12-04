@@ -216,7 +216,7 @@ impl Workspace {
                             .items_center()
                             .child(match &t.icon {
                                 Some(e) => div().size(px(24.)).mr(px(10.)).flex_none().flex().items_center().justify_center().text_size(px(18.)).child(e.clone()),
-                                None => doc_icon_named(if t.meta.markdown { "doc-md" } else { "doc" }),
+                                None => doc_icon_named("doc"),
                             })
                             .child(div().min_w_0().text_size(px(15.)).line_height(px(22.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(title))),
                     )
@@ -420,13 +420,11 @@ impl Workspace {
                 crate::settings::tr("切换并重启", "Switch and Restart"),
                 false,
             ),
-            Confirm::Import { what, target } => {
+            Confirm::Import { paths, target } => {
                 let place = self.drop_place(target);
-                let what_s = match what {
-                    crate::app::DropImport::Local(id) => crate::localized_format!("「{}」", "“{}”", title_of(id)),
-                    crate::app::DropImport::Files(p) if p.len() == 1 => crate::localized_format!("「{}」", "“{}”", p[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
-                    crate::app::DropImport::Files(p) => crate::localized_format!("这 {} 项", "these {} items", p.len()),
-                };
+                let what_s = if let [path] = paths.as_slice() {
+                    crate::localized_format!("「{}」", "“{}”", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+                } else { crate::localized_format!("这 {} 项", "these {} items", paths.len()) };
                 (
                     crate::localized_format!("是否将{}导入到「{}」？", "Import {} into “{}”?", what_s, place),
                     crate::settings::tr("会复制一份到文档库里，原文件不会改动。", "A copy goes into the library; the original file is left as it is.").to_string(),
@@ -515,7 +513,7 @@ impl Workspace {
                             }
                             Confirm::SaveFailed => w.resolve_save_failed(true, window, cx),
                             Confirm::SwitchLibrary(root) => cx.defer(move |cx| crate::app::switch_library(root, cx)),
-                            Confirm::Import { what, target } => w.import_dropped(what, target, window, cx),
+                            Confirm::Import { paths, target } => w.import_dropped(paths, target, window, cx),
                         }
                         cx.notify();
                     }))),

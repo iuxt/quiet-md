@@ -17,13 +17,12 @@ pub struct Line {
 pub const MAX_LINES: usize = 1200;
 
 /// What a reader sees: block text in document order, one line per paragraph.
-pub fn readable(text: &str, markdown: bool) -> String {
-    if markdown { return text.to_string() }
+pub fn readable(text: &str) -> String {
     crate::docxml::parse(text).map_or_else(|_| text.to_string(), |d| d.plain_text())
 }
 
-fn split(text: &str, markdown: bool) -> Vec<String> {
-    let body = readable(text, markdown);
+fn split(text: &str) -> Vec<String> {
+    let body = readable(text);
     let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
     if lines.len() > MAX_LINES {
         lines.truncate(MAX_LINES);
@@ -32,9 +31,9 @@ fn split(text: &str, markdown: bool) -> Vec<String> {
     lines
 }
 
-pub fn diff(old: &str, new: &str, markdown: bool) -> Vec<Line> {
-    let a = split(old, markdown);
-    let b = split(new, markdown);
+pub fn diff(old: &str, new: &str) -> Vec<Line> {
+    let a = split(old);
+    let b = split(new);
     sequence(&a, &b).into_iter().map(|(kind, i)| Line { kind, text: if kind == Kind::Removed { a[i].clone() } else { b[i].clone() } }).collect()
 }
 
@@ -272,7 +271,7 @@ mod tests {
 
     #[test]
     fn added_removed_and_unchanged_lines() {
-        let d = diff("one\ntwo\nthree", "one\nTWO\nthree\nfour", true);
+        let d = diff("<p>one</p><p>two</p><p>three</p>", "<p>one</p><p>TWO</p><p>three</p><p>four</p>");
         assert_eq!(counts(&d), (2, 1));
         assert_eq!(d[0], Line { kind: Kind::Same, text: "one".into() });
         assert_eq!(d[1], Line { kind: Kind::Removed, text: "two".into() });
@@ -283,7 +282,7 @@ mod tests {
 
     #[test]
     fn identical_documents_have_no_changes() {
-        let d = diff("<p>a</p>", "<p>a</p>", false);
+        let d = diff("<p>a</p>", "<p>a</p>");
         assert_eq!(counts(&d), (0, 0));
         assert!(d.iter().all(|l| l.kind == Kind::Same));
     }
@@ -292,7 +291,7 @@ mod tests {
     fn xml_markup_is_not_compared() {
         let a = "<title>x</title><p>first</p>";
         let b = "<title>x</title><p>second</p>";
-        let d = diff(a, b, false);
+        let d = diff(a, b);
         assert_eq!(counts(&d), (1, 1));
         assert!(d.iter().any(|l| l.text == "first" && l.kind == Kind::Removed));
         assert!(d.iter().any(|l| l.text == "second" && l.kind == Kind::Added));
@@ -326,7 +325,7 @@ mod tests {
     fn formatted_diff_detects_styles_without_text_changes() {
         let a = "<p>same text</p><p>unchanged</p>";
         let b = "<p><b>same text</b></p><p>unchanged</p>";
-        assert_eq!(counts(&diff(a, b, false)), (0, 0));
+        assert_eq!(counts(&diff(a, b)), (0, 0));
         let rows = formatted(a, b).unwrap().unwrap().into_rows().collect::<Vec<_>>();
         assert_eq!(rows.iter().map(|r| (r.kind, r.number)).collect::<Vec<_>>(), [(Kind::Removed, 1), (Kind::Added, 1), (Kind::Same, 2)]);
         assert!(!rows[0].content.text.runs[0].marks.bold);
@@ -378,8 +377,8 @@ mod tests {
 
     #[test]
     fn long_documents_are_truncated() {
-        let many = (0..MAX_LINES + 100).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
-        let d = diff(&many, "", true);
+        let many = (0..MAX_LINES + 100).map(|i| format!("<p>line {i}</p>")).collect::<String>();
+        let d = diff(&many, "");
         assert!(d.len() <= MAX_LINES + 1);
     }
 }

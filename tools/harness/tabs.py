@@ -21,7 +21,7 @@ for i, title in enumerate(["Tab A", "Tab B", "Tab C"], 1):
                       options=dict(root_order=i)))
     (source / "Notes" / filename).write_text(f"<title>{title}</title>\n" +
         "".join(f"<p>{title} line {n}</p>\n" for n in range(120)))
-(source / "quiet.json").write_text(json.dumps(dict(version=4, notes=notes, trash=[])))
+(source / "quiet.json").write_text(json.dumps(dict(version=5, notes=notes, trash=[])))
 preferences = json.dumps({
     "appearance": "light", "english": True, "quick_hotkey": False, "onboarding_done": True,
 })
@@ -86,7 +86,7 @@ assert log.count("tabs: home checked") == 2, log
 empty = work / "empty"
 (empty / ".quiet").mkdir(parents=True)
 (empty / ".quiet/preferences.json").write_text(preferences)
-(empty / "quiet.json").write_text('{"version":4,"notes":[],"trash":[]}')
+(empty / "quiet.json").write_text('{"version":5,"notes":[],"trash":[]}')
 empty_script = work / "empty-steps.txt"
 empty_script.write_text("wait 650\ncheck-tabs empty\nshot empty-tab\nkey cmd-w\ncheck-tabs home\nkey cmd-t\ncheck-tabs empty\n")
 empty_run = work / "empty-run"

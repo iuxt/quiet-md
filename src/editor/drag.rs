@@ -286,7 +286,7 @@ impl Editor {
         if !self.list.viewport_bounds().contains(&p) {
             return None;
         }
-        if !self.markdown && let [id] = ids && let Some(drop) = self.image_side_drop(p, *id) {
+        if let [id] = ids && let Some(drop) = self.image_side_drop(p, *id) {
             return Some(drop);
         }
         let bb = self.block_bounds.borrow();

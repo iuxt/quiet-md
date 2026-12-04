@@ -1086,12 +1086,16 @@ impl Document {
     }
 
     pub(crate) fn asset_sources_including_drawings(&self, include_drawings: bool) -> Vec<String> {
-        fn inline_assets(text: &RichText, out: &mut Vec<String>) {
+        self.asset_sources_with_links(include_drawings, str::to_owned)
+    }
+
+    pub(crate) fn asset_sources_with_links(&self, include_drawings: bool, link_path: impl Fn(&str) -> String) -> Vec<String> {
+        let inline_assets = |text: &RichText, out: &mut Vec<String>| {
             for r in &text.runs {
                 if let Some(f) = r.marks.inline.as_ref().and_then(Inline::file) && f.src_kind == "path" { out.push(f.src.clone()); }
-                if let Some(link) = &r.marks.link && crate::store::markdown_asset_dir(link).is_some() { out.push(link.clone()); }
+                if let Some(link) = &r.marks.link && crate::store::markdown_asset_dir(link).is_some() { out.push(link_path(link)); }
             }
-        }
+        };
         let mut out = vec![];
         inline_assets(&self.title, &mut out);
         self.for_each_block(|b| {

@@ -198,7 +198,6 @@ impl SidebarDrag {
 fn row_face(e: &Entry) -> Div {
     div().h(px(crate::sidebar::ROW_H)).w_full().pl(px(22.)).flex().items_center()
         .child(div().size(px(20.)).flex_none().flex().items_center().justify_center().map(|d| match &e.icon {
-            _ if e.meta.markdown => d.child(icon("doc-md", crate::sidebar::ROW_ICON, Theme::icon())),
             Some(em) => d.text_size(px(13.)).line_height(px(20.)).child(em.clone()),
             None => d.child(icon("doc", crate::sidebar::ROW_ICON, Theme::icon())),
         }))
@@ -215,7 +214,7 @@ impl Workspace {
         let mut stamp = rustc_hash::FxHasher::default();
         // Tree order and the row fields used by sidebar drawing and drag hit testing.
         for e in &self.entries {
-            (&e.id, &e.meta.parent, e.meta.place(), e.meta.local(), &e.title, &e.icon, e.meta.markdown).hash(&mut stamp);
+            (&e.id, &e.meta.parent, e.meta.place(), &e.title, &e.icon).hash(&mut stamp);
         }
         let stamp = stamp.finish();
         let mut cache = self.folder_drag.rows.borrow_mut();
@@ -255,7 +254,7 @@ impl Workspace {
             d.started = true; d.lift.to = 1.;
             self.folder_drag.icon_press = false;
             self.folder_drag.icon_alt = false;
-            self.row_menu = None; self.create_menu = None;
+            self.row_menu = None;
             window.focus(&self.focus);
         }
         self.project_folder_drop();
@@ -308,16 +307,15 @@ impl Workspace {
 
     /// Where something dragged in from outside the tree lands at `at`: into the
     /// folder row under it, or a slot between rows (as a row being moved gets),
-    /// beside the row below it. `local`: a 本机文件 row, which lands only on the
-    /// tree, not back in its own section.
-    pub(crate) fn sidebar_target(&self, at: Point<Pixels>, local: bool) -> Option<crate::sidebar_drop::SidebarDropAt> {
+    /// beside the row below it.
+    pub(crate) fn sidebar_target(&self, at: Point<Pixels>) -> Option<crate::sidebar_drop::SidebarDropAt> {
         use crate::sidebar_drop::SidebarDropAt;
         if !self.list_scroll.bounds().contains(&at) { return None; }
-        let Some(b) = self.folder_drag.bounds.get().filter(|_| !self.folded[1]) else { return (!local).then(SidebarDropAt::top) };
+        let Some(b) = self.folder_drag.bounds.get().filter(|_| !self.folded[1]) else { return Some(SidebarDropAt::top()) };
         let rows = self.drag_rows();
         let y = f32::from(at.y - b.top());
-        // Below the tree: the end of 我的文档 (a 本机文件 row over its own section: nowhere).
-        if y > (rows.len() + 1) as f32 * PITCH + 6. { return (!local).then_some(SidebarDropAt { parent: None, slot: Some((rows.len(), 0)), before: None }); }
+        // Below the tree: the end of 我的文档.
+        if y > (rows.len() + 1) as f32 * PITCH + 6. { return Some(SidebarDropAt { parent: None, slot: Some((rows.len(), 0)), before: None }); }
         // Rows where they stand with the open slot, as for a row being moved: the hit stays put while they make room.
         let cur = self.sidebar_drop.as_ref().and_then(|t| t.slot).map(|s| s.0);
         let top_of = |i: usize| (i + usize::from(cur.is_some_and(|c| i >= c))) as f32 * PITCH;

@@ -114,7 +114,7 @@ impl Workspace {
             if key == id {
                 doc.title = crate::model::RichText::plain(crate::localized_format!("{} 副本", "{} copy", display_title(&doc.title.text)));
             }
-            match self.write_note_copy(&key, doc, parent.map(String::as_str)) {
+            match self.store.create_from_in(&doc, parent.map(String::as_str)) {
                 Ok(new) => {
                     if entry.meta.width != PageWidth::Standard { let _ = self.store.set_width(&new, entry.meta.width); }
                     copies.insert(key, new);
@@ -126,18 +126,6 @@ impl Workspace {
             }
         }
         copies.remove(id)
-    }
-
-    pub(crate) fn write_note_copy(&mut self, id: &str, mut doc: crate::model::Document, parent: Option<&str>) -> anyhow::Result<String> {
-        if self.store.is_markdown(id) {
-            if let Some(path) = self.store.local_path(id) && let Some(dir) = path.parent() {
-                crate::markdown::wiki_images(&mut doc.blocks, dir, None);
-            }
-            let front = self.store.front_matter_of(id);
-            self.store.create_markdown_in(&doc, &front, parent)
-        } else {
-            self.store.create_from_in(&doc, parent)
-        }
     }
 
     /// 查找和替换 (also ⌘F / ⌘⇧H).
@@ -154,7 +142,7 @@ impl Workspace {
         }
         let Some(id) = self.current.clone() else { return vec![] };
         let entry = self.entries.iter().find(|e| e.id == id);
-        let managed = entry.is_some_and(|e| !e.meta.local());
+        let managed = entry.is_some();
         let (child_id, import_id) = (id.clone(), id.clone());
         let pinned = entry.is_some_and(|e| e.meta.pinned);
         let starred = entry.is_some_and(|e| e.meta.starred > 0);
@@ -208,9 +196,7 @@ impl Workspace {
             )
             .when(managed, |d| d.child(menu_item("dm-new-child", "plus", crate::settings::tr("新建子文档", "New child document"), false, false)
                 .on_hover(hover_sub(None))
-                .on_click(cx.listener(move |w, ev: &ClickEvent, _, cx| {
-                    w.show_child_create_menu(child_id.clone(), ev.position() - point(px(180.), px(0.)), cx);
-                }))))
+                .on_click(cx.listener(move |w, _, window, cx| w.new_child(&child_id, window, cx)))))
             .child(
                 menu_item(
                     "dm-pin",
