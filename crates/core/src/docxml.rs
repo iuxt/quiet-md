@@ -104,7 +104,7 @@ pub fn parse(xml: &str) -> Result<Document> {
             });
             continue;
         }
-        parse_block_node(n, &mut doc.blocks);
+        parse_block_node(n, &mut doc.blocks)?;
     }
     if doc.blocks.is_empty() {
         doc.blocks.push(Block::text(""));
@@ -136,7 +136,7 @@ fn parse_align(e: &Element) -> Align {
     }
 }
 
-fn parse_block_node(n: &Node, out: &mut Vec<Block>) {
+fn parse_block_node(n: &Node, out: &mut Vec<Block>) -> Result<()> {
     match n {
         Node::Text(t) => {
             // Stray top-level text: keep it as a paragraph unless whitespace.
@@ -144,11 +144,12 @@ fn parse_block_node(n: &Node, out: &mut Vec<Block>) {
                 out.push(Block::text(t.trim()));
             }
         }
-        Node::El(e) => parse_block(e, out),
+        Node::El(e) => parse_block(e, out)?,
     }
+    Ok(())
 }
 
-fn parse_blocks(children: &[Node]) -> Vec<Block> {
+fn parse_blocks(children: &[Node]) -> Result<Vec<Block>> {
     let mut out = vec![];
     // Runs of inline content directly inside a container become a paragraph.
     let mut pending: Vec<Node> = vec![];
@@ -167,26 +168,26 @@ fn parse_blocks(children: &[Node]) -> Vec<Block> {
         match n {
             Node::El(e) if is_block_tag(&e.name) || e.name == "title" => {
                 flush(&mut pending, &mut out);
-                parse_block(e, &mut out);
+                parse_block(e, &mut out)?;
             }
             other => pending.push(other.clone()),
         }
     }
     flush(&mut pending, &mut out);
-    out
+    Ok(out)
 }
 
-fn parse_block(e: &Element, out: &mut Vec<Block>) {
+fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
     let name = e.name.as_str();
     let mut block = match name {
         // Blocks nested in a paragraph or heading are its (indented) children.
         "p" => {
-            let (inline, nested) = split_inline_and_blocks(&e.children);
+            let (inline, nested) = split_inline_and_blocks(&e.children)?;
             Block::new(BlockKind::Text, inline_text(&inline)).with_children(nested)
         }
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "h7" | "h8" | "h9" => {
             let level = name[1..].parse().unwrap_or(1);
-            let (inline, nested) = split_inline_and_blocks(&e.children);
+            let (inline, nested) = split_inline_and_blocks(&e.children)?;
             Block::new(BlockKind::Heading { level, seq_auto: e.attr("seq") == Some("auto") }, inline_text(&inline))
                 .with_children(nested)
         }
@@ -194,24 +195,24 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
             for c in &e.children {
                 if let Node::El(li) = c {
                     if li.name == "li" {
-                        out.push(parse_li(li, name == "ol"));
+                        out.push(parse_li(li, name == "ol")?);
                     } else {
-                        parse_block(li, out);
+                        parse_block(li, out)?;
                     }
                 }
             }
-            return;
+            return Ok(());
         }
         "li" => {
-            out.push(parse_li(e, false));
-            return;
+            out.push(parse_li(e, false)?);
+            return Ok(());
         }
         "checkbox" => {
-            let (inline, nested) = split_inline_and_blocks(&e.children);
+            let (inline, nested) = split_inline_and_blocks(&e.children)?;
             Block::new(BlockKind::Todo { done: e.attr("done") == Some("true") }, inline_text(&inline))
                 .with_children(nested)
         }
-        "blockquote" => Block::new(BlockKind::Quote, RichText::default()).with_children(non_empty(parse_blocks(&e.children))),
+        "blockquote" => Block::new(BlockKind::Quote, RichText::default()).with_children(non_empty(parse_blocks(&e.children)?)),
         "hr" => Block::new(BlockKind::Divider, RichText::default()),
         "sub-page-list" => Block::new(BlockKind::SubPageList, RichText::default()),
         "countdown" => {
@@ -279,7 +280,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
             },
             RichText::default(),
         )
-        .with_children(non_empty(parse_blocks(&e.children))),
+        .with_children(non_empty(parse_blocks(&e.children)?)),
         "grid" => {
             let cols: Vec<Block> = e
                 .children
@@ -288,15 +289,15 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
                     Node::El(c) if c.name == "column" => Some(c),
                     _ => None,
                 })
-                .map(|c| {
+                .map(|c| -> Result<Block> {
                     let ratio = c.attr("width-ratio").and_then(|v| v.parse().ok()).unwrap_or(0.5);
-                    Block::new(BlockKind::Column { ratio }, RichText::default())
-                        .with_children(non_empty(parse_blocks(&c.children)))
+                    Ok(Block::new(BlockKind::Column { ratio }, RichText::default())
+                        .with_children(non_empty(parse_blocks(&c.children)?)))
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             Block::new(BlockKind::Grid, RichText::default()).with_children(cols)
         }
-        "table" => Block::new(BlockKind::Table(parse_table(e)), RichText::default()),
+        "table" => Block::new(BlockKind::Table(parse_table(e)?), RichText::default()),
         "source" => Block::new(BlockKind::File(file_of(e, FileView::Card)), RichText::default()),
         "figure" if figure_source(e).is_some() => {
             let view = if e.attr("view-type").is_some_and(|v| v.eq_ignore_ascii_case("preview")) { FileView::Preview } else { FileView::Card };
@@ -313,6 +314,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
     block.folded = e.attr("folded") == Some("true");
     block.bg = parse_bg(e, &block.kind);
     out.push(block);
+    Ok(())
 }
 
 fn non_empty(mut v: Vec<Block>) -> Vec<Block> {
@@ -322,8 +324,8 @@ fn non_empty(mut v: Vec<Block>) -> Vec<Block> {
     v
 }
 
-fn parse_li(li: &Element, ordered: bool) -> Block {
-    let (inline, mut nested) = split_inline_and_blocks(&li.children);
+fn parse_li(li: &Element, ordered: bool) -> Result<Block> {
+    let (inline, mut nested) = split_inline_and_blocks(&li.children)?;
     // A <li> whose only content is a <p> uses the paragraph's text.
     let mut text = inline_text(&inline);
     if text.is_empty()
@@ -343,7 +345,7 @@ fn parse_li(li: &Element, ordered: bool) -> Block {
     b.folded = li.attr("folded") == Some("true");
     b.bg = parse_bg(li, &b.kind);
     b.children = nested;
-    b
+    Ok(b)
 }
 
 /// A block background; a callout's own `background-color` is its fill.
@@ -358,14 +360,14 @@ fn bg_attr(b: &Block) -> String {
     }
 }
 
-fn split_inline_and_blocks(children: &[Node]) -> (Vec<Node>, Vec<Block>) {
+fn split_inline_and_blocks(children: &[Node]) -> Result<(Vec<Node>, Vec<Block>)> {
     // A `<source>` inside a paragraph is an inline attachment (文本视图).
     let is_block = |n: Option<&Node>| matches!(n, Some(Node::El(e)) if is_block_tag(&e.name) && e.name != "source");
     let mut inline = vec![];
     let mut blocks = vec![];
     for (i, n) in children.iter().enumerate() {
         match n {
-            Node::El(e) if is_block(Some(n)) => parse_block(e, &mut blocks),
+            Node::El(e) if is_block(Some(n)) => parse_block(e, &mut blocks)?,
             // Spaces before or between nested blocks are layout: table cells
             // keep the indentation but not the newlines.
             Node::Text(t) if is_block(children.get(i + 1)) => {
@@ -375,10 +377,25 @@ fn split_inline_and_blocks(children: &[Node]) -> (Vec<Node>, Vec<Block>) {
             other => inline.push(other.clone()),
         }
     }
-    (inline, blocks)
+    Ok((inline, blocks))
 }
 
-fn parse_table(e: &Element) -> Table {
+const MAX_TABLE_ROWS: usize = 16_384;
+const MAX_TABLE_COLUMNS: usize = 512;
+const MAX_TABLE_SLOTS: usize = 262_144;
+
+fn check_table_size(rows: usize, cols: usize) -> Result<()> {
+    anyhow::ensure!(rows <= MAX_TABLE_ROWS && cols <= MAX_TABLE_COLUMNS
+        && rows.max(1) * cols.max(1) <= MAX_TABLE_SLOTS, "DocxXML 表格超过大小限制");
+    Ok(())
+}
+
+fn table_span(e: &Element, key: &str) -> Result<usize> {
+    let span = e.attr(key).unwrap_or("1").parse::<usize>().map_err(|_| anyhow!("DocxXML 表格跨度无效"))?;
+    Ok(span.max(1))
+}
+
+fn parse_table(e: &Element) -> Result<Table> {
     let mut col_widths = vec![];
     let mut rows: Vec<Vec<TableCell>> = vec![];
     let mut header_rows;
@@ -394,6 +411,9 @@ fn parse_table(e: &Element) -> Table {
             }
         }
     }
+    let mut trs = vec![];
+    rows_of(e, &mut trs, false);
+    check_table_size(trs.len(), 0)?;
     for n in &e.children {
         if let Node::El(c) = n
             && c.name == "colgroup"
@@ -401,16 +421,13 @@ fn parse_table(e: &Element) -> Table {
             for col in &c.children {
                 if let Node::El(col) = col {
                     let w = col.attr("width").and_then(|v| v.trim_end_matches("px").parse().ok()).unwrap_or(100.0);
-                    let span: usize = col.attr("span").and_then(|v| v.parse().ok()).unwrap_or(1);
-                    for _ in 0..span.max(1) {
-                        col_widths.push(w);
-                    }
+                    let end = col_widths.len().saturating_add(table_span(col, "span")?);
+                    check_table_size(trs.len(), end)?;
+                    col_widths.resize(end, w);
                 }
             }
         }
     }
-    let mut trs = vec![];
-    rows_of(e, &mut trs, false);
     // Place cells by HTML occupancy: each cell takes the next free slot of
     // its row; the slots its spans cover become `TableCell::covered`.
     let mut taken: Vec<Vec<bool>> = vec![];
@@ -438,14 +455,17 @@ fn parse_table(e: &Element) -> Table {
                 }
                 all_th &= td.name == "th";
                 any = true;
-                let colspan: usize = td.attr("colspan").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
-                let rowspan: usize = td.attr("rowspan").and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, trs.len() - r);
+                let colspan = table_span(td, "colspan")?;
+                let rowspan = table_span(td, "rowspan")?;
+                let end = c.saturating_add(colspan);
+                check_table_size(trs.len().max(rowspan), end)?;
+                let rowspan = rowspan.min(trs.len() - r);
                 for rr in r..r + rowspan {
                     if rows.len() <= rr {
                         taken.resize_with(rr + 1, Vec::new);
                         rows.resize_with(rr + 1, Vec::new);
                     }
-                    for cc in c..c + colspan {
+                    for cc in c..end {
                         if taken[rr].len() <= cc {
                             taken[rr].resize(cc + 1, false);
                         }
@@ -456,13 +476,13 @@ fn parse_table(e: &Element) -> Table {
                     }
                 }
                 rows[r][c] = TableCell {
-                    blocks: non_empty(parse_blocks(&td.children)),
+                    blocks: non_empty(parse_blocks(&td.children)?),
                     bg: td.attr("background-color").map(|s| ColorName(s.into())),
                     valign: td.attr("vertical-align").map(str::to_string),
                     colspan: colspan as u32,
                     rowspan: rowspan as u32,
                 };
-                c += colspan;
+                c = end;
             }
         }
         kinds.push((*head, any && all_th, first_th));
@@ -487,7 +507,7 @@ fn parse_table(e: &Element) -> Table {
     }
     let mut t = Table { col_widths, header_rows, header_col, rows };
     t.repair();
-    t
+    Ok(t)
 }
 
 /// The `<source>` of a `<figure>`.
@@ -1347,6 +1367,16 @@ mod tests {
     }
 
     #[test]
+    fn table_size_checks_the_full_grid_and_reports_invalid_spans() {
+        let rows = MAX_TABLE_SLOTS / MAX_TABLE_COLUMNS;
+        assert!(check_table_size(rows, MAX_TABLE_COLUMNS).is_ok());
+        assert!(check_table_size(rows + 1, MAX_TABLE_COLUMNS).is_err());
+        assert!(check_table_size(1, MAX_TABLE_COLUMNS + 1).is_err());
+        assert!(check_table_size(MAX_TABLE_ROWS + 1, 1).is_err());
+        assert!(parse("<blockquote><table><tr><td colspan=\"two\"/></tr></table></blockquote>").is_err());
+    }
+
+    #[test]
     fn files_round_trip() {
         let x = "<title>T</title>\n<figure view-type=\"Preview\" align=\"center\"><source path=\"/a/报告 &amp; 1.docx\" name=\"报告 &amp; 1.docx\"/></figure>\n<figure view-type=\"Card\"><source token=\"boxcnX\" name=\"b.zip\"/></figure>\n<p>见 <source path=\"/a/c.pdf\" name=\"c.pdf\"/> 附件</p>\n";
         let doc = parse(x).unwrap();
@@ -1396,9 +1426,15 @@ mod tests {
             }
         }
         let dir = std::env::var("FDL_ROUNDTRIP_DIR").expect("FDL_ROUNDTRIP_DIR");
+        let dir = std::path::Path::new(&dir);
+        let manifest = dir.join(crate::manifest::FILE);
+        if manifest.is_file() {
+            crate::manifest::Manifest::parse(&std::fs::read(&manifest).unwrap())
+                .unwrap_or_else(|e| panic!("{}: {e}", manifest.display()));
+        }
         let mut files = vec![];
-        walk(std::path::Path::new(&dir), &mut files);
-        assert!(!files.is_empty(), "no documents under {dir}");
+        walk(dir, &mut files);
+        assert!(!files.is_empty(), "no documents under {}", dir.display());
         for path in files {
             let src = std::fs::read_to_string(&path).unwrap();
             let doc = parse(&src).unwrap_or_else(|e| panic!("{}: {e}", path.display()));

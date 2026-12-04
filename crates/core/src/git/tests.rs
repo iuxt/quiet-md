@@ -349,6 +349,56 @@ fn staging_assets_uses_lfs_and_incomplete_staged_libraries_do_not_commit() {
 }
 
 #[test]
+fn full_commits_reject_missing_bodies_before_updating_head_or_index() {
+    let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
+    let id = store.create_from(&doc("First")).unwrap();
+    let body = store.file_path(&id).unwrap(); let original = std::fs::read(&body).unwrap();
+    let repo = lib.git(); configure(&repo, &Library::new().0);
+    repo.commit("initial").unwrap();
+    let (head, index) = (repo.head_oid(), repo.index_tree().unwrap().id());
+    std::fs::remove_file(&body).unwrap();
+    assert!(repo.commit("missing body").is_err());
+    assert!(store.git_commit("missing body").is_err());
+    assert_eq!((repo.head_oid(), repo.index_tree().unwrap().id()), (head, index));
+    std::fs::write(&body, original).unwrap();
+    assert!(store.git_commit("restored body").unwrap().is_none());
+}
+
+#[test]
+fn referenced_attachments_with_backup_and_temp_extensions_are_committable() {
+    let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
+    let id = store.create_from(&doc("Attachments")).unwrap();
+    let repo = lib.git(); configure(&repo, &Library::new().0);
+    repo.commit("initial").unwrap();
+    let assets: Vec<_> = ["backup.bak", "draft.tmp"].into_iter().map(|name| {
+        let input = lib.0.join(name); std::fs::write(&input, name).unwrap();
+        crate::store::copy_attachment(&lib.0, &id, &input).unwrap()
+    }).collect();
+    let mut note = doc("Attachments");
+    note.blocks = assets.iter().map(|src| crate::model::Block::new(crate::model::BlockKind::File(crate::model::FileBlock {
+        src_kind: "path".into(), src: src.clone(), name: Path::new(src).file_name().unwrap().to_string_lossy().into_owned(),
+        view: crate::model::FileView::Card,
+    }), RichText::default())).collect();
+    store.save(&id, &note).unwrap();
+    let status = repo.status().unwrap();
+    for path in &assets {
+        assert!(status.changes.iter().any(|change| &change.path == path));
+        assert!(repo.change_preview(path).unwrap().binary);
+        assert!(store.git_discard(path).unwrap_err().to_string().contains("仍在引用"));
+        assert!(lib.0.join(path).is_file());
+    }
+    repo.commit("attach files").unwrap();
+    let head = repo.repo.head().unwrap().peel_to_tree().unwrap();
+    for path in &assets {
+        let entry = head.get_path(Path::new(path)).unwrap();
+        assert!(Pointer::parse(repo.repo.find_blob(entry.id()).unwrap().content()).unwrap().is_some());
+    }
+    std::fs::write(lib.0.join(&assets[1]), b"updated attachment").unwrap();
+    let commit = repo.commit("attachment only").unwrap().unwrap();
+    assert_eq!(repo.history(Some(&id), 3).unwrap()[0].id, commit);
+}
+
+#[test]
 fn commit_and_push_requires_the_resources_referenced_by_staged_notes() {
     let server = Library::new(); let remote = Repository::init_bare(&server.0).unwrap();
     let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
@@ -736,6 +786,7 @@ fn historical_images_and_titles_are_independent_of_current_files() {
     let id = store.create_from(&document).unwrap();
     let repo = lib.git(); configure(&repo, &Library::new().0);
     let commit = repo.commit("old").unwrap().unwrap();
+    store.load_for_edit(&id, false).unwrap();
     store.rename(&id, "Current title").unwrap();
     std::fs::write(lib.0.join("Images/image.png"), b"current picture").unwrap();
     repo.commit("current").unwrap();
@@ -747,8 +798,8 @@ fn historical_images_and_titles_are_independent_of_current_files() {
     assert!(source.starts_with(".quiet/git-preview/"));
     assert_eq!(std::fs::read(lib.0.join(source)).unwrap(), b"old picture");
     assert_eq!(std::fs::read(lib.0.join("Images/image.png")).unwrap(), b"current picture");
-    store.load_for_edit(&id, false).unwrap();
     let restored = store.restore_version(&id, &version.name).unwrap();
+    assert_eq!(restored.title.text, "Old title");
     assert!(restored.asset_sources()[0].starts_with(&format!("Images/{id}/")));
     assert_eq!(std::fs::read(lib.0.join(&restored.asset_sources()[0])).unwrap(), b"old picture");
     assert_eq!(std::fs::read(lib.0.join("Images/image.png")).unwrap(), b"current picture");
@@ -997,7 +1048,7 @@ fn change_previews_isolate_the_selection_and_keep_the_source_snapshot() {
     let lines = preview.source.unwrap().lines().unwrap();
     assert!(lines.iter().any(|row| row.content.contains("Selected")));
     assert!(!lines.iter().any(|row| row.content.contains("later")));
-    for unmanaged in ["Notes/unlisted.xml", "Files/.hidden", "Files/ignored.tmp", "Files/backup.bak"] {
+    for unmanaged in ["Notes/unlisted.xml", "Files/.hidden", "Files/.atomic-write.tmp"] {
         std::fs::write(lib.0.join(unmanaged), "ignored").unwrap();
         assert!(repo.change_preview(unmanaged).is_err());
     }

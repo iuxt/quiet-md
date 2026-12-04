@@ -12,6 +12,7 @@ import tempfile
 import zlib
 
 here = Path(__file__).resolve().parent
+library_version = json.loads((here / "lib_clean/quiet.json").read_text(encoding="utf-8"))["version"]
 work = Path(tempfile.mkdtemp(prefix="quiet-git-ui-"))
 source = work / "source"
 (source / ".quiet").mkdir(parents=True)
@@ -20,7 +21,7 @@ body = "<title>Git regression</title>\n<p>Keep this body.</p>\n"
 (source / "Notes").mkdir()
 (source / f"Notes/{doc_id}.xml").write_text(body)
 (source / "quiet.json").write_text(json.dumps({
-    "version": 5, "trash": [],
+    "version": library_version, "trash": [],
     "notes": [{"id": doc_id, "title": "Git regression", "filename": f"{doc_id}.xml", "createdAt": "1970-01-01T00:00:01Z", "updatedAt": "1970-01-01T00:00:01Z"}],
 }))
 (source / ".quiet/preferences.json").write_text(json.dumps({
@@ -94,7 +95,7 @@ subprocess.run([sys.executable, str(here / "run.py"), str(script), str(source), 
                check=True, timeout=60, env=dict(os.environ, FDL_NOBLINK="1"))
 lib = run / "lib"
 metadata = json.loads((lib / "quiet.json").read_text())
-assert metadata["version"] == 5 and len(metadata["notes"]) == 1, metadata
+assert metadata["version"] == library_version and len(metadata["notes"]) == 1, metadata
 assert metadata["notes"][0]["filename"] == f"{doc_id}.xml"
 assert metadata["notes"][0]["title"] == "Git regression"
 assert (lib / f"Notes/{doc_id}.xml").read_text() == body

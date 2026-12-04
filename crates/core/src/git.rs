@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository, Signature};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, path::{Component, Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::{Component, Path, PathBuf}};
 use crate::manifest::{Manifest, NOTES};
 use crate::store::{DRAWING, INTERNAL, RESOURCE_DIRS, Store};
 
@@ -35,7 +35,7 @@ fn is_xml_note(path: &str) -> bool {
 
 fn with_rules(name: &str, mut text: String) -> String {
     let additions = if name == ".gitattributes" { asset_attributes().collect::<Vec<_>>().join("\n") }
-        else { ".DS_Store\n.quiet/\n*.tmp\nquiet.json.bak\n".into() };
+        else { ".DS_Store\n.quiet/\n.*.tmp\nquiet.json.bak\n".into() };
     for line in additions.lines() {
         if text.lines().any(|existing| existing == line) { continue }
         if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
@@ -303,16 +303,17 @@ impl LibraryRepo {
         if walk.push_head().is_err() { return Ok(vec![]) }
         walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)?;
         let mut out = vec![];
+        let mut asset_paths = HashMap::new();
         for id in walk {
             let commit = self.repo.find_commit(id?)?;
             let tree = commit.tree()?;
             let Ok(entries) = self.tree_manifest(&tree) else { continue };
             if let Some(doc) = document {
-                let current = self.document_key(&tree, &entries, doc)?;
+                let current = self.document_key(&tree, &entries, doc, &mut asset_paths)?;
                 let previous = if let Ok(parent) = commit.parent(0) {
                     let tree = parent.tree()?;
                     match self.tree_manifest(&tree) {
-                        Ok(entries) => self.document_key(&tree, &entries, doc)?,
+                        Ok(entries) => self.document_key(&tree, &entries, doc, &mut asset_paths)?,
                         Err(_) => None,
                     }
                 } else { None };
@@ -324,24 +325,16 @@ impl LibraryRepo {
         Ok(out)
     }
 
-    fn document_key(&self, tree: &git2::Tree<'_>, entries: &BTreeMap<String, Metadata>, document: &str) -> Result<Option<DocumentKey>> {
+    fn document_key(&self, tree: &git2::Tree<'_>, entries: &BTreeMap<String, Metadata>, document: &str,
+        asset_paths: &mut HashMap<Oid, BTreeSet<String>>) -> Result<Option<DocumentKey>> {
         let Some((path, meta)) = entries.iter().find(|(_, meta)| meta.id == document) else { return Ok(None) };
         let Ok(entry) = tree.get_path(Path::new(path)) else { return Ok(None) };
-        let mut drawings = BTreeMap::new();
-        if path.ends_with(".xml") {
-            let blob = self.repo.find_blob(entry.id())?;
-            if let Ok(xml) = std::str::from_utf8(blob.content()) && xml.contains("<drawing")
-                && let Ok(doc) = crate::docxml::parse(xml) {
-                doc.for_each_block(|block| {
-                    if let crate::model::BlockKind::Drawing(drawing) = &block.kind
-                        && drawing.source.split_once('/').is_some_and(|(dir, _)| dir == DRAWING) {
-                        let oid = tree.get_path(Path::new(&drawing.source)).ok().map(|asset| asset.id());
-                        drawings.insert(drawing.source.clone(), oid);
-                    }
-                });
-            }
-        }
-        Ok(Some(DocumentKey { body: entry.id(), path: path.clone(), metadata: serde_json::to_string(meta)?, drawings }))
+        let paths = match asset_paths.entry(entry.id()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(self.note_assets(entry.id())?),
+        };
+        let assets = paths.iter().map(|path| (path.clone(), tree.get_path(Path::new(path)).ok().map(|asset| asset.id()))).collect();
+        Ok(Some(DocumentKey { body: entry.id(), path: path.clone(), metadata: serde_json::to_string(meta)?, assets }))
     }
 
     pub fn revision(&self, commit: &str, document: &str) -> Result<String> {
@@ -719,7 +712,7 @@ pub(crate) fn safe_path(root: &Path, path: &str) -> Result<PathBuf> {
 struct Metadata { id: String, extra: BTreeMap<String, serde_json::Value> }
 
 #[derive(PartialEq, Eq)]
-struct DocumentKey { body: Oid, path: String, metadata: String, drawings: BTreeMap<String, Option<Oid>> }
+struct DocumentKey { body: Oid, path: String, metadata: String, assets: BTreeMap<String, Option<Oid>> }
 
 fn manifest(bytes: &[u8]) -> Result<BTreeMap<String, Metadata>> {
     Ok(manifest_entries(Manifest::parse(bytes)?))
@@ -740,9 +733,7 @@ fn manifest_entries(shared: Manifest) -> BTreeMap<String, Metadata> {
     entries
 }
 
-fn managed_asset_name(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('.') && !name.ends_with(".bak") && !name.ends_with(".tmp")
-}
+fn managed_asset_name(name: &str) -> bool { !name.is_empty() && !name.starts_with('.') }
 
 fn collect(root: &Path, dir: &str, out: &mut BTreeSet<String>) -> Result<()> {
     let dir_path = safe_path(root, dir)?;

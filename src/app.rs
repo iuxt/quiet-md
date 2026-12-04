@@ -1211,28 +1211,31 @@ impl Workspace {
                 self.confirm = Some(Confirm::SaveFailed);
                 return;
             }
-        } else {
-            let Some(id) = self.current.clone() else { return };
-            match self.store.load_for_edit(&id, false) {
-                Ok(doc) => {
-                    if let Some(ed) = &self.editor {
-                        ed.update(cx, |e, cx| e.receive_document(&crate::editor::core::Core::new(doc), cx));
-                    }
-                    self.sync_document(window, cx);
-                    self.save_task = None;
-                    self.unsaved = false;
-                    self.status = SaveStatus::Idle;
-                    self.dirty_since = None;
-                    self.entries = self.store.list();
-                    self.sort();
-                }
-                Err(e) => {
-                    self.status = SaveStatus::Failed(e.to_string());
-                    self.confirm = Some(Confirm::SaveFailed);
-                    return;
-                }
-            }
+        } else if let Err(e) = self.reload_after_save_failure(window, cx) {
+            self.status = SaveStatus::Failed(e.to_string());
+            self.confirm = Some(Confirm::SaveFailed);
+            return;
         }
+        self.resume_after_save(window, cx);
+    }
+
+    fn reload_after_save_failure(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let id = self.current.as_deref().ok_or_else(|| anyhow::anyhow!("文档不存在"))?;
+        let doc = self.store.load_for_edit(id, false)?;
+        if let Some(ed) = &self.editor {
+            ed.update(cx, |e, cx| e.receive_document(&crate::editor::core::Core::new(doc), cx));
+        }
+        self.sync_document(window, cx);
+        self.save_task = None;
+        self.unsaved = false;
+        self.status = SaveStatus::Idle;
+        self.dirty_since = None;
+        self.entries = self.store.list();
+        self.sort();
+        Ok(())
+    }
+
+    fn resume_after_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(then) = self.after_save.take() {
             then(self, window, cx);
         }
@@ -1245,10 +1248,13 @@ impl Workspace {
         doc.title = crate::model::RichText::plain(format!("{}{}", doc.title.text, crate::settings::tr("（恢复副本）", " (recovered copy)")));
         match self.store.create_from(&doc) {
             Ok(_) => {
-                self.entries = self.store.list();
-                self.sort();
                 self.confirm = None;
-                self.resolve_save_failed(false, window, cx);
+                if self.reload_after_save_failure(window, cx).is_err() {
+                    self.entries = self.store.list();
+                    self.sort();
+                    self.leave_removed_document(window, cx);
+                }
+                self.resume_after_save(window, cx);
             }
             Err(e) => {
                 self.status = SaveStatus::Failed(e.to_string());
@@ -1936,7 +1942,7 @@ pub(crate) fn check_save_safety(phase: &str, cx: &mut App) {
     if phase == "setup" {
         let mut store = cx.global::<SharedStore>().clone();
         let mut windows = vec![];
-        for name in ["A", "B", "C"] {
+        for name in ["A", "B", "C", "D"] {
             let id = store.create_from(&doc(name)).unwrap();
             let open_id = id.clone();
             let handle = cx.open_window(WindowOptions { focus: false, ..Default::default() }, |window, cx| {
@@ -1946,8 +1952,11 @@ pub(crate) fn check_save_safety(phase: &str, cx: &mut App) {
                 ws.editor.as_ref().unwrap().update(cx, |e, cx| e.receive_document(&crate::editor::core::Core::new(doc(&format!("local-{name}"))), cx));
                 ws.unsaved = true;
             }).unwrap();
-            if name != "C" {
-                std::fs::write(store.file_path(&id).unwrap(), crate::docxml::serialize(&doc(&format!("disk-{name}")))).unwrap();
+            let path = store.file_path(&id).unwrap();
+            match name {
+                "D" => std::fs::remove_file(path).unwrap(),
+                "C" => {}
+                _ => std::fs::write(path, crate::docxml::serialize(&doc(&format!("disk-{name}")))).unwrap(),
             }
             windows.push((handle, id));
         }
@@ -1975,6 +1984,15 @@ pub(crate) fn check_save_safety(phase: &str, cx: &mut App) {
             assert!(!ws.unsaved);
             assert_eq!(ws.editor.as_ref().unwrap().read(cx).core.doc.blocks[0].text.text, "disk-B");
             assert!(ws.store.list().iter().any(|e| Some(&e.id) != ws.current.as_ref() && ws.store.load(&e.id).is_ok_and(|d| d.blocks[0].text.text == "local-B")));
+        }).unwrap();
+        windows[3].0.update(cx, |ws, window, cx| {
+            assert!(ws.unsaved && matches!(ws.confirm, Some(Confirm::SaveFailed)));
+            let resumed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let completed = resumed.clone();
+            ws.after_save = Some(Box::new(move |_, _, _| completed.set(true)));
+            ws.save_failed_copy(window, cx);
+            assert!(resumed.get() && ws.confirm.is_none() && !ws.unsaved && ws.current.is_none());
+            assert_eq!(ws.store.list().iter().filter(|e| ws.store.load(&e.id).is_ok_and(|d| d.blocks[0].text.text == "local-D")).count(), 1);
         }).unwrap();
         windows[0].0.update(cx, |ws, _, cx| {
             ws.editor.as_ref().unwrap().update(cx, |e, cx| e.receive_document(&crate::editor::core::Core::new(doc("after-reload")), cx));

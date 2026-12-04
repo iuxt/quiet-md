@@ -80,6 +80,8 @@ fn trash_opens_parent_and_child_documents_and_history_without_writing_bodies() {
     let folder = s.create_from_in(&doc("Deleted folder"), None).unwrap(); let nested = s.create_from_in(&doc("Nested"), Some(&folder)).unwrap();
     let xml = s.create_from_in(&doc("Stored title"), Some(&nested)).unwrap();
     s.rename(&xml, "Manifest title").unwrap();
+    std::fs::create_dir_all(lib.0.join(IMAGE)).unwrap();
+    std::fs::write(lib.0.join(IMAGE).join("picture.png"), b"picture bytes").unwrap();
     let second = s.create_from_in(&crate::docxml::parse("<title>Image note</title><h1>Heading</h1><img path=\"Images/picture.png\"/>").unwrap(), Some(&nested)).unwrap();
     let ids = [&xml, &second];
     let bodies: Vec<_> = ids.iter().map(|id| (s.file_path(id).unwrap(), std::fs::read(s.file_path(id).unwrap()).unwrap())).collect();
@@ -94,7 +96,10 @@ fn trash_opens_parent_and_child_documents_and_history_without_writing_bodies() {
     assert_eq!(reopened.load_trash(&xml).unwrap().title.text, "Manifest title");
     let image_note = reopened.load_trash(&second).unwrap();
     assert_eq!(image_note.title.text, "Image note"); assert!(image_note.plain_text().contains("Heading"));
-    assert!(Path::new(&image_note.asset_sources()[0]).ends_with("Images/picture.png"));
+    let assets = image_note.asset_sources();
+    assert_eq!(assets.len(), 1);
+    assert!(Path::new(&assets[0]).starts_with(Path::new(IMAGE).join(&second)));
+    assert_eq!(std::fs::read(lib.0.join(&assets[0])).unwrap(), b"picture bytes");
     for id in [&xml, &second] {
         let versions = reopened.versions(id); assert_eq!(versions.len(), 1);
         let name = &versions[0].name;

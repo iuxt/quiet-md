@@ -109,10 +109,9 @@ impl LibraryRepo {
         let changed = !parent.as_ref().is_some_and(|p| p.tree_id() == tree.id());
         if changed {
             let files = tree_files(&self.repo, &tree)?;
-            if staged {
-                validate_tree(&self.repo, &files)
-                    .context("暂存区中的文档库不完整，请同时暂存相关的 quiet.json 和正文")?;
-            }
+            validate_tree(&self.repo, &files).context(if staged {
+                "暂存区中的文档库不完整，请同时暂存相关的 quiet.json 和正文"
+            } else { "工作区中的文档库不完整，无法提交" })?;
             self.validate_commit_assets(&files, before.as_ref())?;
         }
         if staged && changed {
@@ -147,7 +146,7 @@ impl LibraryRepo {
     pub fn discard(&self, path: &str) -> Result<()> {
         ensure!(!is_internal_path(path), "文档库本机文件不通过 Git 恢复");
         let target = safe_path(&self.root, path)?;
-        let status = self.status()?;
+        let (status, working) = self.status_and_worktree()?;
         ensure!(status.changes.iter().any(|c| c.path == path && c.unstaged), "这个文件没有未暂存的修改");
         let index = self.index_tree()?;
         if let Ok(entry) = index.get_path(Path::new(path)) {
@@ -168,6 +167,12 @@ impl LibraryRepo {
             }
             std::fs::create_dir_all(target.parent().unwrap())?;
             crate::store::write_atomic(&target, &bytes)?;
+        } else if is_asset_path(path) {
+            let tree = self.repo.find_tree(working.id)?;
+            for (note, oid) in tree_files(&self.repo, &tree)?.into_iter().filter(|(note, _)| is_xml_note(note)) {
+                ensure!(!self.note_assets(oid)?.contains(path), "文章仍在引用此资源，无法丢弃：{note} → {path}");
+            }
+            std::fs::remove_file(&target)?;
         } else {
             ensure!(!matches!(path, MANIFEST | ".gitattributes" | ".gitignore"), "文档库必需文件不能丢弃");
             // New notes must also leave the manifest, otherwise their missing body breaks the library.

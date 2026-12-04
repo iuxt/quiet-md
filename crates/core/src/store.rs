@@ -346,9 +346,7 @@ pub(crate) fn write_atomic_with(path: &Path, write: impl FnOnce(&mut std::fs::Fi
 }
 
 fn write_atomic_impl(path: &Path, sync_dir: bool, write: impl FnOnce(&mut std::fs::File) -> Result<()>, before_replace: impl FnOnce() -> Result<()>) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let tmp = PathBuf::from(tmp);
+    let tmp = path.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> Result<()> {
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         write(&mut file)?;
@@ -1279,6 +1277,7 @@ impl Store {
             let _ = self.reload_virtual();
             return Err(error);
         }
+        if let Some(baseline) = self.loaded_titles.borrow_mut().get_mut(id) { title.clone_into(baseline); }
         self.record_file_change(id, before);
         Ok(meta)
     }
