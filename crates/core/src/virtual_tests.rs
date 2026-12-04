@@ -491,7 +491,7 @@ fn invalid_manifest_versions_are_refused_without_changing_the_library() {
         let bytes = serde_json::to_vec(&manifest).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let error = Store::open_library_at(lib.0.clone()).err().unwrap();
-        assert!(format!("{error:#}").contains("不支持的文档库清单版本"));
+        assert!(format!("{error:#}").contains(&format!("不支持的文档库清单版本（当前为 {version}，需要 {}）", crate::manifest::VERSION)));
         assert!(store.save(&id, &doc("Changed")).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(std::fs::read(store.path(&id)).unwrap(), body);

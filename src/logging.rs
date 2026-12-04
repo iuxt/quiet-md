@@ -91,19 +91,3 @@ pub fn write(line: &str) {
     let _ = writeln!(f, "[{secs}] {line}");
     let _ = f.flush();
 }
-
-/// A launch that cannot continue: logged, shown (Windows has no console),
-/// exit code 1.
-pub fn fatal(what: &str, err: &anyhow::Error) -> ! {
-    write(&format!("ERROR {what}: {err:#} (log: {})", path().display()));
-    #[cfg(target_os = "windows")]
-    {
-        let text = format!("{what}\n\n{err:#}\n\n日志 / Log: {}", path().display());
-        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        #[link(name = "user32")]
-        unsafe extern "system" { fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32; }
-        // MB_OK | MB_ICONERROR
-        unsafe { MessageBoxW(std::ptr::null_mut(), wide(&text).as_ptr(), wide("Quiet.md").as_ptr(), 0x10); }
-    }
-    std::process::exit(1)
-}

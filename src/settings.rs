@@ -1487,7 +1487,8 @@ fn diagnostic_for(message: &str, english: bool) -> String {
     const TEMPLATES: &[(&str, &str)] = &[
         ("无法初始化文档库 Git：{}", "Could not initialize Git for the library: {}"),
         ("缺少文档库清单 quiet.json", "The library is missing its quiet.json manifest."),
-        ("不支持的文档库清单版本", "Unsupported library manifest version."),
+        ("不支持的文档库清单版本（当前为 {}，需要 {}）", "Unsupported library manifest version (found {}, expected {})."),
+        ("quiet.json 清单无效", "The quiet.json manifest is invalid."),
         ("远端文档库格式不兼容", "The remote library uses an unsupported format."),
         ("同步冲突：{} ({}) 的父文档已被移除", "Sync conflict: the parent of {} ({}) was removed."),
         ("同步冲突：{}", "Sync conflict: {}"),
@@ -1577,7 +1578,7 @@ mod localization_tests {
         let source = "无法载入文档库清单 /tmp/我的笔记/quiet.json";
         assert_eq!(diagnostic_for(source, false), source);
         assert_eq!(diagnostic_for(source, true), "Could not load the library manifest /tmp/我的笔记/quiet.json");
-        assert_eq!(diagnostic_for("不支持的文档库清单版本", true), "Unsupported library manifest version.");
+        assert_eq!(diagnostic_for("不支持的文档库清单版本（当前为 4，需要 5）", true), "Unsupported library manifest version (found 4, expected 5).");
         assert_eq!(diagnostic_for("unknown OS error", true), "unknown OS error");
     }
 

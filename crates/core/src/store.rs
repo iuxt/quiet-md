@@ -419,8 +419,11 @@ pub const EXPORT_FILE_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// Bound the actual read as well as metadata: files can grow after inspection.
 pub fn read_bounded(path: &std::path::Path, limit: u64) -> Result<Vec<u8>> {
+    read_open_bounded(&std::fs::File::open(path)?, limit)
+}
+
+pub(crate) fn read_open_bounded(file: &std::fs::File, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
     anyhow::ensure!(file.metadata()?.len() <= limit, "文件超过导出大小限制");
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;

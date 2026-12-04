@@ -91,7 +91,7 @@ impl Manifest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.version == VERSION, "不支持的文档库清单版本");
+        ensure!(self.version == VERSION, "不支持的文档库清单版本（当前为 {}，需要 {}）", self.version, VERSION);
         ensure!(!self.extra.contains_key("folders"), "清单中不能包含旧文件夹");
         let mut ids = HashSet::new();
         let mut insert = |id: &str| -> Result<()> {

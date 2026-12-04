@@ -524,8 +524,10 @@ fn status_counts_commits_to_push_and_pull() {
     assert_eq!(counts(&repo), (2, 0));
     repo.push(&auth).unwrap();
     let original = peer.head_oid();
-    peer.fetch_status(&auth).unwrap();
-    assert_eq!(counts(&peer), (0, 2));
+    let mut status = peer.status().unwrap();
+    status.update_commit_counts(peer.refresh_commit_counts(&server.0.to_string_lossy(), &auth).unwrap());
+    assert_eq!((status.ahead, status.behind), (0, 2));
+    assert!(status.changes.is_empty());
     assert_eq!(peer.head_oid(), original);
     assert_eq!(b.load(&id).unwrap().title.text, "Original");
     assert!(b.git_pull(&auth).unwrap());
@@ -535,6 +537,53 @@ fn status_counts_commits_to_push_and_pull() {
     a.rename(&id, "Remote edit after pull").unwrap(); repo.commit("remote").unwrap(); repo.push(&auth).unwrap();
     peer.fetch_status(&auth).unwrap();
     assert_eq!(counts(&peer), (1, 1));
+}
+
+#[test]
+fn a_late_status_fetch_leaves_a_newer_tracking_ref_in_place() {
+    let server = Library::new(); Repository::init_bare(&server.0).unwrap();
+    let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
+    let repo = lib.git(); configure(&repo, &server.0);
+    let id = store.create_from(&doc("Original")).unwrap();
+    repo.commit("initial").unwrap();
+    let original = repo.head_oid();
+    store.rename(&id, "Updated").unwrap(); repo.commit("updated").unwrap();
+    let updated = repo.head_oid();
+    let config = repo.config().unwrap();
+    let tracking = repo.tracking_ref(&config.remote, &config.branch).unwrap().unwrap();
+    repo.update_tracking_after_fetch(&config, &tracking, None, Some(updated)).unwrap();
+    repo.update_tracking_after_fetch(&config, &tracking, None, Some(original)).unwrap();
+    repo.update_tracking_after_fetch(&config, &tracking, Some(original), None).unwrap();
+    assert_eq!(repo.upstream(&tracking).unwrap(), Some(updated));
+    repo.update_tracking_after_fetch(&config, &tracking, Some(updated), None).unwrap();
+    assert_eq!(repo.upstream(&tracking).unwrap(), None);
+}
+
+#[test]
+fn cached_status_detects_same_size_asset_edits_and_rechecks_lfs_placeholders() {
+    let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
+    let repo = lib.git(); configure(&repo, &Library::new().0);
+    let path = "Files/test.bin";
+    let file = lib.0.join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"original").unwrap();
+    repo.commit("initial").unwrap();
+    let mut cache = StatusCache::default();
+    // Cross a second boundary so the initial fingerprint can be cached on Unix.
+    #[cfg(unix)]
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(repo.status_cached(&mut cache).unwrap().changes.is_empty());
+    let modified = file.metadata().unwrap().modified().unwrap();
+    std::fs::write(&file, b"modified").unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
+    let status = repo.status_cached(&mut cache).unwrap();
+    assert!(status.visible_changes().any(|change| change.path == path && change.unstaged));
+
+    let pointer = Pointer::of(b"original");
+    std::fs::write(&file, pointer.text()).unwrap();
+    assert!(repo.status_cached(&mut cache).unwrap().changes.is_empty());
+    std::fs::remove_dir_all(repo.repo.path().join("lfs/objects")).unwrap();
+    assert!(repo.status_cached(&mut cache).is_err());
 }
 
 #[test]
@@ -1042,7 +1091,7 @@ fn change_previews_isolate_the_selection_and_keep_the_source_snapshot() {
     // A malformed unrelated pointer would fail a full worktree scan.
     std::fs::create_dir_all(lib.0.join("Files")).unwrap();
     std::fs::write(lib.0.join("Files/other"), b"version https://git-lfs.github.com/spec/v1\nbroken").unwrap();
-    assert!(repo.read_worktree(false).is_err());
+    assert!(repo.read_worktree(false, None).is_err());
     let preview = repo.change_preview(&path).unwrap();
     std::fs::write(lib.0.join(&path), "<p>later</p>").unwrap();
     let lines = preview.source.unwrap().lines().unwrap();

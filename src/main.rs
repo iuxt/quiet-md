@@ -133,18 +133,62 @@ pub(crate) fn open_main_window(scripted: bool, at: Option<Bounds<Pixels>>, cx: &
 /// existing one, after first launch's pages for a new one). The main view
 /// opens in a new window, or takes over `into` — first launch's own window,
 /// so the pages give way to the notes without a second window.
-pub(crate) fn start(scripted: bool, into: Option<&mut Window>, cx: &mut App) -> Option<Entity<app::Workspace>> {
+pub(crate) fn start(scripted: bool, into: Option<&mut Window>, cx: &mut App) -> anyhow::Result<Option<Entity<app::Workspace>>> {
+    cx.set_global(shared_store::SharedStore::open()?);
     shortcuts::init(cx);
-    match shared_store::SharedStore::open() {
-        Ok(s) => cx.set_global(s),
-        Err(err) => logging::fatal("无法打开文档库 / Could not open the library", &err),
-    }
     git::start_auto_pull(cx);
     if !scripted { quick_note::install(cx); }
     app::set_menus(cx);
     let took = into.map(|window| window.replace_root(cx, app::Workspace::new));
     if took.is_none() { open_main_window(scripted, None, cx); }
-    took
+    Ok(took)
+}
+
+struct LibraryOpenError { root: String, causes: Vec<String>, focus: FocusHandle }
+
+impl Render for LibraryOpenError {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        use theme::Theme;
+        div().size_full().flex().flex_col().gap(px(14.)).p(px(24.))
+            .bg(Theme::bg_body()).text_color(Theme::text()).font_family(theme::UI_FONT)
+            .track_focus(&self.focus)
+            .on_key_down(|ev, window, _| {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "escape") { window.remove_window(); }
+            })
+            .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD)
+                .child(settings::tr("无法打开文档库", "Could not open the library")))
+            .child(div().id("library-error-detail").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(8.))
+                .text_size(px(13.)).text_color(Theme::text_caption())
+                .child(self.root.clone()).children(self.causes.iter().cloned().map(|cause| div().child(cause))))
+            .child(div().flex().justify_end().child(ui::primary_button("library-error-close", "确定")
+                .on_click(|_, window, _| window.remove_window())))
+    }
+}
+
+fn show_library_open_error(root: &std::path::Path, err: &anyhow::Error, scripted: bool, cx: &mut App) {
+    logging::write(&format!("ERROR 无法打开文档库 / Could not open the library: {err:#} (log: {})", logging::path().display()));
+    let root = root.display().to_string();
+    let causes = err.chain().map(|cause| settings::diagnostic(&cause.to_string())).collect();
+    let bounds = Bounds::centered(None, size(px(520.), px(270.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions { title: Some("Quiet.md".into()), ..Default::default() }),
+        app_id: Some(APP_ID.into()),
+        is_minimizable: false,
+        focus: !scripted,
+        ..Default::default()
+    };
+    if let Err(e) = cx.open_window(options, |window, cx| {
+        devtools::start(window, cx);
+        cx.new(|cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window);
+            LibraryOpenError { root, causes, focus }
+        })
+    }) {
+        logging::write(&format!("ERROR could not show the library error: {e:#}"));
+        cx.quit();
+    }
 }
 
 fn main() {
@@ -160,7 +204,7 @@ fn main() {
     let app = Application::new().with_assets(assets::Assets);
     // macOS keeps running after the last window closes (quick notes stay
     // available); clicking the Dock icon then brings the main window back.
-    app.on_reopen(|cx| if cx.windows().is_empty() && !onboarding::pending() { open_main_window(false, None, cx); });
+    app.on_reopen(|cx| if cx.windows().is_empty() && cx.has_global::<shared_store::SharedStore>() { open_main_window(false, None, cx); });
     app.run(move |cx: &mut App| {
         #[cfg(target_os = "macos")]
         set_app_icon();
@@ -177,14 +221,15 @@ fn main() {
         settings::sync_dark(cx);
         themes::load(&settings::prefs().theme_id(), false, || cx.text_system().all_font_names());
         let quick_enabled = !scripted;
-        if onboard { onboarding::open(scripted, cx); } else { start(scripted, None, cx); }
         cx.on_window_closed(move |cx| {
-            // Closing first launch's window before it finished quits: there is no library yet.
-            if (!quick_enabled || !cfg!(target_os = "macos") || onboarding::pending()) && cx.windows().is_empty() {
+            // First launch and a failed library open have no workspace to reopen.
+            if (!quick_enabled || !cfg!(target_os = "macos") || !cx.has_global::<shared_store::SharedStore>()) && cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
+        if onboard { onboarding::open(scripted, cx); }
+        else if let Err(err) = start(scripted, None, cx) { show_library_open_error(&root, &err, scripted, cx); }
         if !scripted {
             cx.activate(true);
         }

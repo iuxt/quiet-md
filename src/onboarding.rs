@@ -10,13 +10,7 @@ use crate::ui;
 use gpui::*;
 use gpui::prelude::FluentBuilder;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-static PENDING: AtomicBool = AtomicBool::new(false);
-
-/// First launch's window is open and no library is chosen yet.
-pub fn pending() -> bool { PENDING.load(Ordering::Relaxed) }
 
 /// A new library gets the pages; `QUIET_MD_ONBOARDING` shows them anyway (previews, screenshots).
 pub fn wanted(root: &Path, scripted: bool) -> bool {
@@ -263,7 +257,6 @@ pub struct Onboarding {
 }
 
 pub fn open(scripted: bool, cx: &mut App) {
-    PENDING.store(true, Ordering::Relaxed);
     crate::shortcuts::init(cx);
     let options = crate::main_window_options(scripted, None, cx);
     cx.open_window(options, |window, cx| {
@@ -415,7 +408,6 @@ impl Onboarding {
             self.error = Some(format!("{}{}", tr("无法在这里创建文档库：", "Couldn't create the library here: "), crate::settings::diagnostic(&e.to_string())));
             return cx.notify();
         }
-        PENDING.store(false, Ordering::Relaxed);
         // The chosen library may already hold preferences (one synced from another Mac).
         crate::settings::load();
         save_lang(self.lang);
@@ -439,7 +431,14 @@ impl Onboarding {
     fn hand_over(&mut self, import_error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self._ticker = Task::ready(());
         if let Some((_, t)) = self.film_tex.take() { let _ = window.drop_image(t); }
-        let ws = crate::start(self.scripted, Some(window), cx);
+        let ws = match crate::start(self.scripted, Some(window), cx) {
+            Ok(ws) => ws,
+            Err(e) => {
+                self.importing = None;
+                self.error = Some(e.chain().map(|cause| crate::settings::diagnostic(&cause.to_string())).collect::<Vec<_>>().join("\n"));
+                return cx.notify();
+            }
+        };
         let hotkey_error = (cfg!(target_os = "macos") && self.hotkey != crate::shortcuts::global_key())
             .then(|| crate::shortcuts::set_global(&self.hotkey, cx).err()).flatten().map(|e| e.to_string());
         if let Some(e) = hotkey_error.or(import_error) && let Some(ws) = ws {

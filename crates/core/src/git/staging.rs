@@ -146,7 +146,7 @@ impl LibraryRepo {
     pub fn discard(&self, path: &str) -> Result<()> {
         ensure!(!is_internal_path(path), "文档库本机文件不通过 Git 恢复");
         let target = safe_path(&self.root, path)?;
-        let (status, working) = self.status_and_worktree()?;
+        let (status, working) = self.status_and_worktree(None)?;
         ensure!(status.changes.iter().any(|c| c.path == path && c.unstaged), "这个文件没有未暂存的修改");
         let index = self.index_tree()?;
         if let Ok(entry) = index.get_path(Path::new(path)) {

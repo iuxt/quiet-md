@@ -1,6 +1,6 @@
 //! Library Git settings. All repository and network work runs off the UI thread.
 use crate::{app::{Confirm, Workspace}, editor::core::Core, input::TextField, settings::tr, theme::{self, Theme}, ui};
-use fdl_core::git::{Auth, Config, LibraryRepo, Status};
+use fdl_core::git::{Auth, Config, LibraryRepo, Status, StatusCache};
 use gpui::{prelude::FluentBuilder, *};
 use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 
@@ -13,6 +13,7 @@ pub(crate) struct GitPanel {
     username: Entity<TextField>, token: Entity<TextField>, pub(super) message: Entity<TextField>,
     auto_pull_minutes: Option<u32>,
     pub(super) status: Option<Status>, settings_error: Option<String>, settings_notice: Option<String>,
+    status_cache: StatusCache, remote_refresh: Option<(Arc<str>, bool)>,
     pub(super) selected: Option<String>, pub(super) preview: Option<crate::git_panel::GitPreview>, pub(super) loading: bool,
     pub(super) source: bool, pub(super) request: Arc<()>,
     pub(super) files: std::rc::Rc<crate::git_panel::GitFiles>, pub(super) file_scroll: ListState,
@@ -46,6 +47,7 @@ impl Workspace {
             message: field(tr("提交说明", "Commit message"), &message, false),
             auto_pull_minutes: None,
             status: None, settings_error: error, settings_notice: None,
+            status_cache: Default::default(), remote_refresh: None,
             selected: None, preview: None, loading: false, source: false, request: Arc::new(()),
             files: crate::git_panel::GitFiles::new(None), file_scroll: ListState::new(0, ListAlignment::Top, px(0.)),
             preview_task: None, preview_lock: Default::default(),
@@ -69,6 +71,7 @@ impl Workspace {
         let saved_minutes = auto_pull::settings(cx).0;
         let panel = self.git.as_mut().unwrap(); panel.settings_error = None; panel.settings_notice = None;
         let settings_feedback = matches!(action, Action::Enable | Action::Configure | Action::Clone(_));
+        let refresh = if let Action::Refresh { report_error } = action { Some(report_error) } else { None };
         panel.clear_preview();
         let config = Config { name: panel.name.read(cx).text.clone(), email: panel.email.read(cx).text.clone(), remote: panel.remote.read(cx).text.trim().to_string(),
             branch: String::new(), lfs_url: panel.lfs.read(cx).text.trim().to_string(),
@@ -78,6 +81,8 @@ impl Workspace {
         let mut saved = None;
         let message = panel.message.read(cx).text.clone();
         let Some(guard) = self.store.begin_file_task() else { return };
+        let mut status_cache = refresh.map(|_| std::mem::take(&mut panel.status_cache));
+        let remote_auth = refresh.map(|_| auth.clone());
         let mut writer = self.store.tree_writer();
         let task = cx.background_executor().spawn(async move {
             let mut restored = BTreeSet::new();
@@ -103,12 +108,7 @@ impl Workspace {
                         if writer.git_commit_restoring(&message, &mut restored)?.is_some() { tr("本地版本已保存", "Local version saved").to_string() }
                         else { tr("内容没有变化，无需新增提交", "No changes; no commit needed").to_string() }
                     },
-                    Action::Refresh { report_error } => {
-                        if let Err(error) = repo.fetch_status(&auth) && report_error {
-                            sync_error = Some(format!("{error:#}"));
-                        }
-                        String::new()
-                    },
+                    Action::Refresh { .. } => String::new(),
                     Action::Push => { repo.push(&auth)?; tr("已推送到远端", "Pushed to remote").to_string() },
                     Action::Pull => match writer.git_pull(&auth) {
                         Ok(changed) => {
@@ -131,21 +131,23 @@ impl Workspace {
                     },
                     _ => String::new(),
                 };
-                let status = if sync_error.is_some() { repo.status().ok() } else { Some(repo.status()?) };
+                let status = if let Some(cache) = &mut status_cache { Some(repo.status_cached(cache)?) }
+                    else if sync_error.is_some() { repo.status().ok() } else { Some(repo.status()?) };
                 Ok((status, notice, None))
             })().map_err(|e| format!("{e:#}"));
-            (writer, result, restored, adopt_tree, refresh_all, saved, sync_error)
+            (writer, result, restored, adopt_tree, refresh_all, saved, sync_error, status_cache)
         });
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let _guard = guard;
-            let (writer, result, restored, adopt_tree, refresh_all, saved, sync_error) = task.await;
+            let (writer, result, restored, adopt_tree, refresh_all, saved, sync_error, status_cache) = task.await;
             if let Some((config, auth)) = saved {
                 let _ = AsyncApp::update(cx, |cx| auto_pull::configure(&config, auth, cx));
                 let _ = this.update(cx, |w, _| { if let Some(panel) = &mut w.git { panel.auto_pull_minutes = None; } });
             }
             let _ = this.update_in(cx, |w, window, cx| {
                 if adopt_tree { w.store.receive_tree(writer); }
+                if let Some(cache) = status_cache && let Some(panel) = &mut w.git { panel.status_cache = cache; }
+                let status_loaded = result.is_ok();
                 match result {
                     Ok((status, notice, clone)) => {
                         if let Some(path) = clone { w.confirm = Some(Confirm::SwitchLibrary(path)); }
@@ -184,6 +186,38 @@ impl Workspace {
                     }));
                     if let Some(path) = path { w.select_git_change(path, window, cx); }
                     else if let Some(p) = w.git.as_mut() { p.selected = None; }
+                }
+                drop(guard);
+                if status_loaded && let Some((report_error, auth)) = refresh.zip(remote_auth) {
+                    w.refresh_git_remote(report_error, auth, window, cx);
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn refresh_git_remote(&mut self, report_error: bool, auth: Auth, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.git else { return };
+        let Some(status) = panel.status.as_ref().filter(|s| !s.remote.is_empty()) else { return };
+        if let Some((remote, report)) = &mut panel.remote_refresh && remote.as_ref() == status.remote {
+            *report |= report_error;
+            return;
+        }
+        let remote: Arc<str> = Arc::from(status.remote.as_str());
+        panel.remote_refresh = Some((remote.clone(), report_error));
+        let root = self.store.library_root();
+        let expected_remote = remote.clone();
+        let task = cx.background_executor().spawn(async move { LibraryRepo::open(&root)?.refresh_commit_counts(&expected_remote, &auth) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |w, cx| {
+                let Some(panel) = &mut w.git else { return };
+                let Some((_, report_error)) = panel.remote_refresh.take_if(|(request, _)| Arc::ptr_eq(request, &remote)) else { return };
+                let Some(status) = panel.status.as_mut().filter(|s| s.remote == remote.as_ref()) else { return };
+                match result {
+                    Ok(counts) => status.update_commit_counts(counts),
+                    Err(error) if report_error => w.show_toast_kind(ui::ToastKind::Error, &crate::settings::diagnostic(&format!("{error:#}")), cx),
+                    Err(_) => {},
                 }
                 cx.notify();
             });

@@ -11,10 +11,12 @@ mod transport;
 mod changes;
 mod settings;
 mod staging;
+mod status_cache;
 mod sync;
 pub use changes::{ChangeDocument, ChangePreview, SourceDiff};
 pub use lfs::Pointer;
 pub(crate) use staging::CommitScope;
+pub use status_cache::StatusCache;
 pub use sync::CommitAndPush;
 #[cfg(test)] mod tests;
 
@@ -83,7 +85,15 @@ pub struct Change { pub path: String, pub document: Option<std::sync::Arc<Change
 pub struct Status { pub branch: String, pub remote: String, pub head: Option<String>, pub changes: Vec<Change>, pub ahead: usize, pub behind: usize }
 impl Status {
     pub fn visible_changes(&self) -> impl Iterator<Item = &Change> { self.changes.iter().filter(|c| !c.auto_restore) }
+
+    pub fn update_commit_counts(&mut self, counts: CommitCounts) {
+        if self.branch == counts.branch && self.remote == counts.remote && self.head == counts.head {
+            (self.ahead, self.behind) = (counts.ahead, counts.behind);
+        }
+    }
 }
+
+pub struct CommitCounts { branch: String, remote: String, head: Option<String>, ahead: usize, behind: usize }
 #[derive(Clone, Debug)]
 pub struct Commit { pub id: String, pub message: String, pub author: String, pub time: i64 }
 
@@ -157,24 +167,32 @@ impl LibraryRepo {
         Ok(files)
     }
 
-    fn working_tree(&self, cache: bool) -> Result<Oid> { Ok(self.read_worktree(cache)?.id) }
+    fn working_tree(&self, cache: bool) -> Result<Oid> { Ok(self.read_worktree(cache, None)?.id) }
 
-    fn read_worktree(&self, cache: bool) -> Result<Worktree> {
+    fn read_worktree(&self, cache: bool, mut status_cache: Option<&mut StatusCache>) -> Result<Worktree> {
         let mut index = Index::new()?;
         let lfs = lfs::Lfs::new(self.repo.path());
         let mut placeholders = BTreeSet::new();
-        for path in self.files()? {
+        let files = self.files()?;
+        if let Some(cache) = &mut status_cache { cache.retain(&self.root, &files); }
+        for path in files {
             let file = safe_path(&self.root, &path)?;
             if !file.exists() { continue }
-            let bytes = crate::store::read_bounded(&file, crate::store::EXPORT_FILE_LIMIT)?;
             let content = if is_asset_path(&path) {
-                let pointer = if let Some(p) = Pointer::parse(&bytes)? {
-                    lfs.copy_to(&p, &mut std::io::sink()).context("工作区存在未下载的 LFS 指针，未提交")?;
+                let (pointer, placeholder) = if let Some(status_cache) = &mut status_cache { status_cache.pointer(&path, &file)? }
+                else {
+                    let bytes = crate::store::read_bounded(&file, crate::store::EXPORT_FILE_LIMIT)?;
+                    match Pointer::parse(&bytes)? {
+                        Some(pointer) => (pointer, true),
+                        None => (if cache { lfs.store(&bytes)? } else { Pointer::of(&bytes) }, false),
+                    }
+                };
+                if placeholder {
+                    lfs.copy_to(&pointer, &mut std::io::sink()).context("工作区存在未下载的 LFS 指针，未提交")?;
                     placeholders.insert(path.clone());
-                    p
-                } else if cache { lfs.store(&bytes)? } else { Pointer::of(&bytes) };
+                }
                 pointer.text().into_bytes()
-            } else { bytes };
+            } else { crate::store::read_bounded(&file, crate::store::EXPORT_FILE_LIMIT)? };
             let id = self.repo.blob(&content)?;
             index.add(&IndexEntry { ctime: IndexTime::new(0, 0), mtime: IndexTime::new(0, 0), dev: 0, ino: 0,
                 mode: 0o100644, uid: 0, gid: 0, file_size: content.len() as u32, id, flags: 0, flags_extended: 0, path: path.into_bytes() })?;
@@ -182,8 +200,12 @@ impl LibraryRepo {
         Ok(Worktree { id: index.write_tree_to(&self.repo)?, placeholders })
     }
 
-    pub fn status(&self) -> Result<Status> {
-        let mut status = self.status_and_worktree()?.0;
+    pub fn status(&self) -> Result<Status> { self.scan_status(None) }
+
+    pub fn status_cached(&self, cache: &mut StatusCache) -> Result<Status> { self.scan_status(Some(cache)) }
+
+    fn scan_status(&self, cache: Option<&mut StatusCache>) -> Result<Status> {
+        let mut status = self.status_and_worktree(cache)?.0;
         let head = status.head.as_deref().and_then(|id| Oid::from_str(id).ok());
         (status.ahead, status.behind) = self.commit_counts(&status.remote, &status.branch, head).unwrap_or_default();
         Ok(status)
@@ -191,11 +213,7 @@ impl LibraryRepo {
 
     fn commit_counts(&self, remote: &str, branch: &str, head: Option<Oid>) -> Result<(usize, usize)> {
         let Some(tracking) = self.tracking_ref(remote, branch)? else { return Ok((0, 0)) };
-        let upstream = match self.repo.refname_to_id(&tracking) {
-            Ok(id) => Some(id),
-            Err(e) if e.code() == git2::ErrorCode::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
+        let upstream = self.upstream(&tracking)?;
         match (head, upstream) {
             (Some(head), Some(upstream)) => Ok(self.repo.graph_ahead_behind(head, upstream)?),
             (Some(id), None) | (None, Some(id)) => {
@@ -207,11 +225,19 @@ impl LibraryRepo {
         }
     }
 
-    fn status_and_worktree(&self) -> Result<(Status, Worktree)> {
+    fn upstream(&self, tracking: &str) -> Result<Option<Oid>> {
+        match self.repo.refname_to_id(tracking) {
+            Ok(id) => Ok(Some(id)),
+            Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn status_and_worktree(&self, cache: Option<&mut StatusCache>) -> Result<(Status, Worktree)> {
         let config = self.config()?;
         let head = self.repo.head().ok().and_then(|h| h.peel_to_commit().ok());
         let before = head.as_ref().map(|c| c.tree()).transpose()?;
-        let working = self.read_worktree(false)?;
+        let working = self.read_worktree(false, cache)?;
         let after = self.repo.find_tree(working.id)?;
         let index = self.index_tree()?;
         let mut changes = self.changes_between(before.as_ref(), &index, &after)?;
@@ -386,16 +412,40 @@ impl LibraryRepo {
     }
 
     /// Refresh the comparison without checking out notes or downloading LFS objects.
-    pub fn fetch_status(&self, auth: &Auth) -> Result<()> {
-        let config = self.config()?;
+    pub fn fetch_status(&self, auth: &Auth) -> Result<()> { self.fetch_tracking(&self.config()?, auth) }
+
+    fn fetch_tracking(&self, config: &Config, auth: &Auth) -> Result<()> {
         let Some(tracking) = self.tracking_ref(&config.remote, &config.branch)? else { return Ok(()) };
         validate_remote(&config.remote)?;
-        let target = self.download_branch(&config, auth)?;
-        ensure!(self.config()? == config, "同步期间本地文档库发生变化，请重试");
+        let previous = self.upstream(&tracking)?;
+        let target = self.download_branch(config, auth)?;
+        self.update_tracking_after_fetch(config, &tracking, previous, target)
+    }
+
+    fn update_tracking_after_fetch(&self, config: &Config, tracking: &str, previous: Option<Oid>, target: Option<Oid>) -> Result<()> {
+        if target == previous { return Ok(()) }
+        let _lock = Store::lock(&self.root)?;
+        ensure!(&self.config()? == config, "同步期间本地文档库发生变化，请重试");
+        let mut tx = self.repo.transaction()?;
+        tx.lock_ref(tracking)?;
+        // Another fetch, push or pull may have updated this ref during the download.
+        if self.upstream(tracking)? != previous { return Ok(()) }
         if let Some(id) = target {
-            self.repo.reference(&tracking, id, true, "Quiet.md: refresh Git status")?;
-        } else if let Ok(mut reference) = self.repo.find_reference(&tracking) { reference.delete()?; }
+            tx.set_target(tracking, id, None, "Quiet.md: refresh Git status")?;
+        } else { tx.remove(tracking)?; }
+        tx.commit()?;
         Ok(())
+    }
+
+    pub fn refresh_commit_counts(&self, expected_remote: &str, auth: &Auth) -> Result<CommitCounts> {
+        let config = self.config()?;
+        ensure!(config.remote == expected_remote, "同步期间本地文档库发生变化，请重试");
+        self.fetch_tracking(&config, auth)?;
+        let Config { branch, remote, .. } = self.config()?;
+        ensure!(remote == expected_remote, "同步期间本地文档库发生变化，请重试");
+        let head = self.repo.head().ok().and_then(|h| h.peel_to_commit().ok()).map(|c| c.id());
+        let (ahead, behind) = self.commit_counts(&remote, &branch, head)?;
+        Ok(CommitCounts { branch, remote, head: head.map(|id| id.to_string()), ahead, behind })
     }
 
     fn tracking_ref(&self, remote: &str, branch: &str) -> Result<Option<String>> {
@@ -491,7 +541,7 @@ impl LibraryRepo {
     }
 
     fn pull_worktree(&self) -> Result<Option<Worktree>> {
-        let (status, working) = self.status_and_worktree()?;
+        let (status, working) = self.status_and_worktree(None)?;
         if status.changes.is_empty() { return Ok(Some(working)) }
         if status.head.is_some() {
             return Ok(status.changes.iter().all(|change| is_internal_path(&change.path)).then_some(working));
