@@ -27,3 +27,9 @@ python3 tools/perf/resource_probe.py script.txt synthetic-library /tmp/quiet-pro
 - `bench` 的 step 和 frame 分别计命令处理、同步绘帧；分位数不能直接相加，也不是按键到屏幕的端到端延迟。活动操作受脚本节奏和硬件影响。
 
 `mem_probe.py` 仍适合用 `footprint` 分解截图时刻的内存类别；README 的帧基准见 [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md)。
+
+## 画板帧耗时
+
+`python3 tools/perf/board_bench.py` 生成 1,000 和 10,000 个元素的临时画板，记录平移、缩放、拖动带绑定箭头的形状及方向键移动的耗时，检查保存后的绑定。1,000 元素画板从全览开始测平移。10,000 元素画板放大后再测平移，密集全览会触发当前 macOS GPUI 的 Metal 实例缓冲区上限。
+
+`BOARD_BASELINE=<旧版 devtools 二进制> python3 tools/perf/board_bench.py` 对照两份二进制的耗时，并用 Pillow 逐像素比较截图。用 `FDL_BIN` 可指定当前版本二进制。

@@ -974,20 +974,21 @@ pub fn render_element_with_lookup(
     element: &Element,
     lookup: &std::collections::HashMap<&str, &Element>,
 ) -> (Vec<Drawable>, Option<Bounds>) {
-    let hole = match element {
-        Element::Arrow(_) => label_hole(element, lookup),
-        Element::Line(line) if !line.polygon => label_hole(element, lookup),
-        _ => None,
-    };
-    (render_element(element), hole)
+    (render_element(element), linear_label_hole(element, |id| lookup.get(id).copied()))
 }
 
-fn label_hole(element: &Element, lookup: &std::collections::HashMap<&str, &Element>) -> Option<Bounds> {
+/// A label move updates the clip without regenerating the connector's path.
+pub fn linear_label_hole<'a>(element: &Element, mut lookup: impl FnMut(&str) -> Option<&'a Element>) -> Option<Bounds> {
     const BOUND_TEXT_PADDING: f64 = 5.0;
+    match element {
+        Element::Arrow(_) => {}
+        Element::Line(line) if !line.polygon => {}
+        _ => return None,
+    }
     let bound = element.base().bound_elements.as_ref()?;
     bound.iter().find_map(|item| {
         if item.kind != crate::core::element::BoundElementType::Text { return None; }
-        let Element::Text(t) = lookup.get(item.id.as_str()).copied()? else { return None };
+        let Element::Text(t) = lookup(&item.id)? else { return None };
         Some(Bounds::new(t.base.x, t.base.y, t.base.x + t.base.width, t.base.y + t.base.height)
             .expand(BOUND_TEXT_PADDING))
     })

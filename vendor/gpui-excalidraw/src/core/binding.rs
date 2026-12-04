@@ -205,11 +205,10 @@ pub fn sync_container_text(scene: &mut Scene) {
     }
 
     for (id, cid, font_size, line_height, family, text) in jobs {
-        if let Some(points) = scene.get(&cid).and_then(label_path) {
-            // Arrow labels sit at the path midpoint like upstream's bound text
-            // and keep their intrinsic size instead of filling the container.
+        if let Some(container) = scene.get(&cid).filter(|e| e.is_linear()) {
+            // Connector labels keep their intrinsic size and default to the path midpoint.
             let position = scene.get(&id).and_then(|e| if let Element::Text(t) = e { t.label_position } else { None }).unwrap_or(0.5);
-            let Some(mid) = path_position(&points, position) else {
+            let Some(mid) = label_anchor(container, position) else {
                 continue;
             };
             let width = crate::text::text_width_in(&text, font_size, family);
@@ -274,7 +273,9 @@ pub fn label_path(element: &Element) -> Option<Vec<Point>> {
     Some(points.into_iter().map(|p| p.rotate(b.angle, pivot)).collect())
 }
 
-fn path_position(points: &[Point], position: f64) -> Option<Point> {
+/// Locate a connector label by its fraction of the path length.
+pub fn label_anchor(element: &Element, position: f64) -> Option<Point> {
+    let points = label_path(element)?;
     if points.len() < 2 {
         return points.first().copied();
     }

@@ -17,15 +17,18 @@ mod elbow;
 mod palette;
 #[path = "drawing_chart.rs"]
 mod chart;
+#[path = "drawing_paint.rs"]
+mod painting;
 use commands::Property;
 use edit::{AlignSelection, selection_indices, selection_bounds, transform_selection};
+use painting::{DrawingPaint, ElementPaint};
 
 use super::{drawing_scene::{self, DrawingScene, MAX_COORD, MAX_ELEMENTS, MAX_POINTS, MAX_SOURCE}, render::Env, view::{Editor, EditorEvent}};
 use crate::{input::{TextField, TextFieldEvent}, model::{BlockId, BlockKind, Drawing}, settings::tr, store::{self, Store}, theme::{self, Theme}, ui};
 use fdl_core::git::Pointer;
 use gpui::{prelude::FluentBuilder, *};
 use quiet_excalidraw::core::{self as scene, arrowhead::Arrowhead, bounds::element_bounds, element::{Element, TextElement}, factory::{self, ElementOptions}, geometry::Point as World, scene::Scene, types::{FillStyle, FontFamily, Roundness, RoundnessType, StrokeStyle, TextAlign as DrawingAlign, VerticalAlign}};
-use quiet_excalidraw::render::shape::{Drawable, Op, Rgba as Ink, render_element, render_element_with_lookup, stroke_clip_regions};
+use quiet_excalidraw::render::shape::{Drawable, Op, Rgba as Ink, render_element, stroke_clip_regions};
 actions!(drawing, [SaveDrawing, UndoDrawing, RedoDrawing, CopyDrawing, CutDrawing, PasteDrawing, SelectDrawing, DuplicateDrawing,
     GroupDrawing, UngroupDrawing, MoveDrawingBack, MoveDrawingForward, EditDrawingPoints, LinkDrawing, LockDrawing, CopyDrawingStyle, PasteDrawingStyle, FindDrawing, OpenDrawing, ExportDrawing, CopyDrawingPng, PasteDrawingText, DrawingPalette]);
 
@@ -190,7 +193,7 @@ enum Gesture {
     Text { start: World, end: World, target: TextTarget },
     Laser,
     Lasso { path: Vec<World>, previous: Vec<usize> },
-    Label { index: usize, line: usize, path: Vec<World>, start: World, offset: World },
+    Label { index: usize, path: Vec<World>, start: World, offset: World },
     CropPan { index: usize, pointer: World, delta: World },
     Crop { pointer: World, corner: usize, start: scene::bounds::Bounds, rect: scene::bounds::Bounds, index: usize },
     Box { start: World, end: World, previous: Vec<usize>, deep: bool },
@@ -284,7 +287,7 @@ pub(crate) struct DrawingEditor {
     redo: Vec<DrawingState>,
     saved: DrawingState,
     imported: bool,
-    artwork: Rc<Vec<(Vec<Drawable>, Option<scene::Bounds>)>>,
+    artwork: Rc<DrawingPaint>,
     images: Rc<HashMap<String, Arc<RenderImage>>>,
     raster_artwork: RefCell<HashMap<String, (u64, Arc<RenderImage>)>>,
     busy: bool,
@@ -334,10 +337,7 @@ impl DrawingEditor {
 
     fn rebuild(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-        let lookup = self.doc.scene.non_deleted().map(|e| (e.id(), e)).collect();
-        self.artwork = Rc::new(self.doc.scene.elements.iter().map(|e| {
-            if e.is_deleted() { (vec![], None) } else { render_element_with_lookup(e, &lookup) }
-        }).collect());
+        self.artwork = Rc::new(self.artwork.rebuild(&self.doc.scene));
     }
 
     fn decode_image(file: &scene::scene::BinaryFileData) -> Option<Arc<RenderImage>> {
@@ -638,7 +638,7 @@ impl DrawingEditor {
         let label = &self.doc.scene.elements[index];
         if e.base().locked || label.base().locked { return false; }
         let Some(path) = scene::binding::label_path(e) else { return false };
-        self.gesture = Some(Gesture::Label { index, line, path, start, offset: element_center(label) - start });
+        self.gesture = Some(Gesture::Label { index, path, start, offset: element_center(label) - start });
         true
     }
 
@@ -1440,11 +1440,17 @@ impl DrawingEditor {
 
     fn edit_canvas_text(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let e = &self.doc.scene.elements[index];
-        if let Element::Text(t) = e { self.start_text(element_center(e), Some(index), text_to_edit(t).to_owned(), window, cx); }
+        if let Element::Text(t) = e {
+            let anchor = t.container_id.as_deref().and_then(|id| self.doc.scene.get(id))
+                .and_then(|container| scene::binding::label_anchor(container, t.label_position.unwrap_or(0.5)));
+            self.start_text(anchor.unwrap_or_else(|| element_center(e)), Some(index), text_to_edit(t).to_owned(), window, cx);
+        }
     }
 
     fn start_container_text(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_text(element_center(&self.doc.scene.elements[index]), None, String::new(), window, cx);
+        let container = &self.doc.scene.elements[index];
+        let anchor = scene::binding::label_anchor(container, 0.5).unwrap_or_else(|| element_center(container));
+        self.start_text(anchor, None, String::new(), window, cx);
         if self.text_at.is_some() {
             self.text_container = Some(index);
             self.field.update(cx, |f, _| f.align = crate::model::Align::Center);
@@ -1990,14 +1996,8 @@ impl Render for DrawingEditor {
             Some(Gesture::Ink { points, pressures, .. }) => self.ink_shape(points, pressures).map(|el| render_element(&el)),
             _ => None,
         }};
-        let geometry: Vec<_> = scene.elements.iter().map(|e| (element_bounds(e), element_center(e), e.base().angle)).collect();
         let show_frames = self.export_options.show_frames;
-        let clips: Vec<_> = scene.elements.iter().map(|e| {
-            if show_frames { e.base().frame_id.as_deref().and_then(|id| scene.get(id)).map(element_bounds) } else { None }
-        }).collect();
-        let hidden_frames: Vec<_> = scene.elements.iter().map(|e| !show_frames && matches!(e, Element::Frame(_) | Element::MagicFrame(_))).collect();
         let copy_preview = preview.is_some() && matches!(self.gesture, Some(Gesture::Move { copy: true, .. }));
-        let originals: Vec<_> = self.doc.scene.elements.iter().map(|e| (element_center(e), e.base().angle)).collect();
         let selection = self.selection.clone();
         let lasso = if let Some(Gesture::Lasso { path, .. }) = &self.gesture { path.clone() } else { Vec::new() };
         let box_select = match self.gesture {
@@ -2006,14 +2006,7 @@ impl Render for DrawingEditor {
                 self.text_drag(start, end).map(|(at, w)| (at, at + World::new(w, self.text_size * 1.25))),
             _ => None,
         };
-        let mut transformed = HashMap::new();
-        if preview.is_some() {
-            let lookup = scene.non_deleted().map(|e| (e.id(), e)).collect();
-            for (i, e) in scene.elements.iter().enumerate() {
-                let label_moved = matches!(self.gesture, Some(Gesture::Label { line, .. }) if line == i);
-                if !e.is_deleted() && (label_moved || *e != self.doc.scene.elements[i]) { transformed.insert(i, render_element_with_lookup(e, &lookup)); }
-            }
-        }
+        let transformed = preview.as_ref().map_or_else(HashMap::new, |doc| art.preview(doc));
         let fit = self.fit;
         let weak = cx.weak_entity();
         let offset = self.offset;
@@ -2038,28 +2031,30 @@ impl Render for DrawingEditor {
             });
             let origin = bounds.origin + offset;
             if let Some((size, step)) = grid { paint_grid(bounds, origin, size, step, zoom, window); }
-            for (i, (artwork, (extent, pivot, angle))) in art.iter().zip(geometry).enumerate() {
-                if hidden_frames[i] { continue; }
-                if artwork.0.is_empty() && !transformed.contains_key(&i) || erasing.contains(&i) || editing_text == Some(i) { continue; }
-                let screen = |p: World| origin + point(px((p.x * zoom) as f32), px((p.y * zoom) as f32));
-                let box_bounds = Bounds::from_corners(screen(World::new(extent.min_x, extent.min_y)), screen(World::new(extent.max_x, extent.max_y)));
+            let screen = |p: World| origin + point(px((p.x * zoom) as f32), px((p.y * zoom) as f32));
+            let world = |p: Point<Pixels>| World::new(f64::from(p.x - origin.x) / zoom, f64::from(p.y - origin.y) / zoom);
+            let view = scene::Bounds::from_points(&[world(bounds.origin), world(bounds.bottom_right())]).expand(96. / zoom);
+            for (i, original) in art.iter().enumerate() {
+                let artwork = transformed.get(&i).unwrap_or(original);
+                let geometry = artwork.geometry;
+                if !show_frames && geometry.is_frame || artwork.drawables.is_empty() || erasing.contains(&i) || editing_text == Some(i) { continue; }
                 if copy_preview && selection.contains(&i) {
-                    let (pivot, angle) = originals[i];
-                    paint_artwork(artwork, origin, zoom, pivot, angle, dark, &images, window, cx);
+                    paint_artwork(original, origin, zoom, dark, &images, window, cx);
                 }
-                if !bounds.intersects(&box_bounds.dilate(px(96.))) { continue; }
-                let mask = clips[i].map(|rect| ContentMask { bounds: Bounds::from_corners(screen(World::new(rect.min_x, rect.min_y)), screen(World::new(rect.max_x, rect.max_y))) });
+                if !view.intersects(&geometry.bounds) { continue; }
+                let mask = geometry.frame.filter(|_| show_frames).map(|frame| {
+                    let rect = transformed.get(&frame).unwrap_or_else(|| art.get(frame)).geometry.bounds;
+                    ContentMask { bounds: Bounds::from_corners(screen(World::new(rect.min_x, rect.min_y)), screen(World::new(rect.max_x, rect.max_y))) }
+                });
                 window.with_content_mask(mask, |window| {
                 if let Some((image, rect)) = rasters.get(&i) {
                     let b = Bounds::from_corners(screen(World::new(rect.min_x, rect.min_y)), screen(World::new(rect.max_x, rect.max_y)));
                     let _ = window.paint_image(b, Corners::default(), image.clone(), 0, false);
                 } else {
-                    let artwork = transformed.get(&i).unwrap_or(artwork);
-                    paint_artwork(artwork, origin, zoom, pivot, angle, dark, &images, window, cx);
+                    paint_artwork(artwork, origin, zoom, dark, &images, window, cx);
                 }
                 });
             }
-            let screen = |p: World| origin + point(px((p.x * zoom) as f32), px((p.y * zoom) as f32));
             for (a, b) in &snap_guides {
                 let mut path = PathBuilder::stroke(px(1.)); path.move_to(screen(*a)); path.line_to(screen(*b));
                 if let Ok(path) = path.build() { window.paint_path(path, Theme::drawing_accent().opacity(0.6)); }
@@ -2209,12 +2204,12 @@ fn text_to_edit(t: &TextElement) -> &str {
     if t.original_text.is_empty() { &t.text } else { &t.original_text }
 }
 
-fn paint_artwork((drawables, hole): &(Vec<Drawable>, Option<scene::Bounds>), origin: Point<Pixels>, zoom: f64,
-    pivot: World, angle: f64, dark: bool, images: &HashMap<String, Arc<RenderImage>>, window: &mut Window, cx: &mut App) {
+fn paint_artwork(artwork: &ElementPaint, origin: Point<Pixels>, zoom: f64, dark: bool,
+    images: &HashMap<String, Arc<RenderImage>>, window: &mut Window, cx: &mut App) {
     let screen = |p: World| origin + point(px((p.x * zoom) as f32), px((p.y * zoom) as f32));
-    let map = |p: World| screen(p.rotate(angle, pivot));
-    for (i, d) in drawables.iter().enumerate() {
-        if let Some(hole) = hole.filter(|_| i == 0) {
+    let map = |p: World| screen(p.rotate(artwork.geometry.angle, artwork.geometry.pivot));
+    for (i, d) in artwork.drawables.iter().enumerate() {
+        if let Some(hole) = artwork.hole.filter(|_| i == 0) {
             let mask = window.content_mask().bounds;
             let world = |p: Point<Pixels>| World::new(f64::from(p.x - origin.x) / zoom, f64::from(p.y - origin.y) / zoom);
             let view = scene::Bounds::from_points(&[world(mask.origin), world(mask.bottom_right())]);

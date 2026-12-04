@@ -134,22 +134,19 @@ impl DrawingEditor {
         let scale = (180. / extent.width().max(1.)).min(118. / extent.height().max(1.));
         let center = extent.center(); let art = self.artwork.clone(); let images = self.images.clone();
         let show_frames = self.export_options.show_frames;
-        let geometry: Vec<_> = self.doc.scene.elements.iter().map(|e| {
-            let hidden = !show_frames && matches!(e, Element::Frame(_) | Element::MagicFrame(_));
-            let clip = if show_frames { e.base().frame_id.as_deref().and_then(|id| self.doc.scene.get(id)).map(element_bounds) } else { None };
-            (hidden, element_center(e), e.base().angle, clip)
-        }).collect();
         let dark = self.dark_canvas;
         let area = Rc::new(Cell::new(Point::<Pixels>::default())); let paint_area = area.clone();
         let content = canvas(move |bounds, _, _| paint_area.set(bounds.center()), move |bounds, (), w, cx| {
             let origin = bounds.center() - point(px((center.x * scale) as f32), px((center.y * scale) as f32));
             let screen = |p: World| origin + point(px((p.x * scale) as f32), px((p.y * scale) as f32));
-            for (artwork, (hidden, pivot, angle, clip)) in art.iter().zip(geometry) {
-                if hidden { continue; }
-                let mask = clip.map(|r| ContentMask { bounds: Bounds::from_corners(
-                    screen(World::new(r.min_x,r.min_y)), screen(World::new(r.max_x,r.max_y))) });
+            for artwork in art.iter() {
+                if !show_frames && artwork.geometry.is_frame { continue; }
+                let mask = artwork.geometry.frame.filter(|_| show_frames).map(|frame| {
+                    let r = art.get(frame).geometry.bounds;
+                    ContentMask { bounds: Bounds::from_corners(screen(World::new(r.min_x,r.min_y)), screen(World::new(r.max_x,r.max_y))) }
+                });
                 w.with_content_mask(mask, |w| {
-                    paint_artwork(artwork, origin, scale, pivot, angle, dark, &images, w, cx);
+                    paint_artwork(artwork, origin, scale, dark, &images, w, cx);
                 });
             }
             w.paint_quad(outline(Bounds::from_corners(screen(a), screen(b)), Theme::drawing_selection(), BorderStyle::Solid));
@@ -745,13 +742,23 @@ impl DrawingEditor {
         let view = self.viewport.get();
         if let Some((p, index)) = self.text_at {
             let t = index.and_then(|i| match &self.doc.scene.elements[i] { Element::Text(t) => Some(t), _ => None });
+            let container = self.text_container.map(|i| &self.doc.scene.elements[i])
+                .or_else(|| t.and_then(|t| self.doc.scene.get(t.container_id.as_deref()?)));
             let field = self.field.read(cx);
-            let width = if let Some(t) = t.filter(|t| !t.auto_resize || t.container_id.is_some()) { t.base.width * self.zoom }
+            let text_width = || scene::text::text_width_in(&field.text, f64::from(field.size), t.map_or(self.text_font, |t| t.font_family));
+            let label_width = container.is_some_and(Element::is_linear).then(text_width);
+            let width = if let Some(width) = label_width { width + f64::from(field.size) }
+                else if let Some(t) = t.filter(|t| !t.auto_resize || t.container_id.is_some()) { t.base.width * self.zoom }
                 else if let Some(width) = self.text_width { width * self.zoom }
-                else if let Some(i) = self.text_container { (self.doc.scene.elements[i].base().width - 10.).max(10.) * self.zoom }
-                else { scene::text::text_width_in(&field.text, f64::from(field.size), t.map_or(self.text_font, |t| t.font_family)) + f64::from(field.size) };
+                else if let Some(c) = container { (c.base().width - 10.).max(10.) * self.zoom }
+                else { text_width() + f64::from(field.size) };
             let w = px((width as f32).max(30.).min(f32::from(view.size.width).max(30.)));
-            let at = if let Some(t) = t { World::new(t.base.x, t.base.y) } else if self.text_container.is_some() {
+            let at = if let Some(width) = label_width {
+                let padding = (f64::from(w) - width).max(0.) / 2.;
+                let adjust = match field.align { crate::model::Align::Left => padding, crate::model::Align::Center => 0., crate::model::Align::Right => -padding };
+                let height = field.text.split('\n').count() as f64 * f64::from(field.line_height);
+                World::new(p.x - (f64::from(w) / 2. - adjust) / self.zoom, p.y - height / (2.*self.zoom))
+            } else if let Some(t) = t { World::new(t.base.x, t.base.y) } else if self.text_container.is_some() {
                 World::new(p.x - f64::from(f32::from(w)) / (2.*self.zoom), p.y - self.text_size*0.625)
             } else { p };
             let pos = self.offset + point(px((at.x*self.zoom) as f32), px((at.y*self.zoom) as f32));
