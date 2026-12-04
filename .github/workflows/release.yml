@@ -165,25 +165,15 @@ jobs:
 
   publish:
     needs: [preflight, macos, windows, linux]
-    runs-on: macos-15
+    runs-on: ubuntu-22.04
     timeout-minutes: 90
     permissions:
       contents: write
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.preflight.outputs.commit }}
-          fetch-depth: 0
           persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: release-macos
-          env-vars: MACOSX_DEPLOYMENT_TARGET
-      - name: Install release tools
-        run: |
-          rustup component add clippy
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
@@ -204,7 +194,7 @@ jobs:
           paths = [list(Path('dist/incoming').rglob(name)) for name in names]
           if any(len(matches) != 1 for matches in paths):
               raise SystemExit('Expected exactly one package for each platform')
-          command = [sys.executable, 'scripts/publish-github-release.py', '--publish', 'dist/github', '--create-tag']
+          command = [sys.executable, 'scripts/publish-github-release.py', '--publish', 'dist/github', '--create-tag', '--checks-passed']
           notes = Path(f'docs/releases/{version}.md')
           if notes.is_file():
               command.extend(['--notes', str(notes)])
@@ -215,9 +205,3 @@ jobs:
               status = 'Published stable release' if os.environ['PUBLISH_RELEASE'] == 'true' else 'Verified release draft'
               summary.write(f'{status}: https://github.com/iuxt/quiet-md/releases/tag/v{version}\n')
           PYTHON
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: verified-release-assets
-          path: dist/github/*
-          if-no-files-found: error
-          retention-days: 14

@@ -14,7 +14,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO = "iuxt/quiet-md"
@@ -96,30 +95,24 @@ def prepare(items, output):
     return sorted(output.iterdir())
 
 
-def verify_downloads(output, downloaded):
-    expected = {path.name: path for path in output.iterdir() if path.is_file()}
-    actual = {path.name: path for path in downloaded.iterdir() if path.is_file()}
-    if actual.keys() != expected.keys():
+def asset_fingerprints(paths):
+    return {path.name: (path.stat().st_size, f"sha256:{digest(path)}") for path in paths}
+
+
+def matches_asset(item, fingerprint):
+    checksum = item.get("digest")
+    if item["state"] == "uploaded" and not checksum:
+        raise ValueError(f"Uploaded asset is missing a GitHub SHA-256 digest: {item['name']}")
+    return item["state"] == "uploaded" and (item["size"], checksum) == fingerprint
+
+
+def verify_assets(expected, assets):
+    if len(assets) != len(expected) or {item["name"] for item in assets} != expected.keys():
         raise ValueError("Uploaded release assets are incomplete or contain unexpected files")
-    for name, path in expected.items():
-        if path.stat().st_size != actual[name].stat().st_size or digest(path) != digest(actual[name]):
+    for item in assets:
+        name = item["name"]
+        if not matches_asset(item, expected[name]):
             raise ValueError(f"Uploaded asset differs: {name}")
-
-
-def https_download(url, path, limit):
-    class HTTPSOnly(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            if not newurl.startswith("https://"):
-                raise ValueError("Release download attempted a non-HTTPS redirect")
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
-    opener = urllib.request.build_opener(HTTPSOnly())
-    with opener.open(url, timeout=60) as response, path.open("wb") as stream:
-        count = 0
-        for chunk in iter(lambda: response.read(1024 * 1024), b""):
-            count += len(chunk)
-            if count > limit:
-                raise ValueError(f"Download exceeds expected size: {url}")
-            stream.write(chunk)
 
 
 def remote_tag_commit(tag):
@@ -134,7 +127,7 @@ def remote_tag_commit(tag):
 
 def release_state(tag):
     args = ["gh", "release", "view", tag, "--repo", REPO, "--json", "tagName,isDraft,isPrerelease,assets"]
-    result = subprocess.run(args, cwd=ROOT, text=True, capture_output=True)
+    result = subprocess.run(args, cwd=ROOT, encoding="utf-8", capture_output=True)
     if result.returncode == 0:
         return json.loads(result.stdout)
     if result.stderr.strip() == "release not found":
@@ -147,50 +140,52 @@ def require_draft(state, tag):
         raise ValueError(f"Release {tag} must be a stable draft to resume")
 
 
-def resume_assets(state, tag, output, assets, release):
-    expected = {path.name: path for path in assets}
-    existing = {}
+def resume_assets(state, tag, output, assets, expected, release):
+    uploaded = {}
+    seen = set()
     interrupted = []
     for item in state["assets"]:
         name = item["name"]
-        if name not in expected or name in existing:
+        if name not in expected or name in seen:
             raise ValueError(f"Unexpected or duplicate draft asset: {name}")
-        existing[name] = item
-        if item.get("state") == "starter" and item.get("size") == 0 and isinstance(item.get("id"), int):
-            interrupted.append(item)
-        elif item.get("state") != "uploaded":
+        seen.add(name)
+        if item["state"] == "uploaded":
+            uploaded[name] = item
+            continue
+        # gh exports a GraphQL node ID. The asset API URL carries the REST ID.
+        asset_id = re.fullmatch(rf"https://api\.github\.com/repos/{REPO}/releases/assets/([0-9]+)", item.get("apiUrl") or "")
+        if item["state"] != "starter" or item["size"] != 0 or asset_id is None:
             raise ValueError(f"Unexpected state for draft asset: {name}")
+        interrupted.append(asset_id[1])
 
-    uploaded = set(existing) - {item["name"] for item in interrupted}
-    if uploaded:
+    different = [name for name, item in uploaded.items() if not matches_asset(item, expected[name])]
+    if different:
+        if uploaded.keys() != expected.keys():
+            raise ValueError(f"Draft asset differs from this build: {different[0]}. Retry with the original packages.")
+        # A complete draft can be promoted from a new build. Retain its original assets.
         with tempfile.TemporaryDirectory(prefix="quiet-draft-check-") as temp:
             downloaded = Path(temp)
-            patterns = [item for name in sorted(uploaded) for item in ("--pattern", name)]
-            run("gh", "release", "download", tag, "--repo", REPO, "--dir", downloaded, *patterns)
-            if uploaded == expected.keys():
-                # A complete draft can be promoted from a new workflow run. The
-                # old package bytes remain authoritative even if a rebuild differs.
-                packages = [downloaded / pattern.format(version=release) for pattern in PLATFORMS.values()]
-                inventory(packages, release)
-                for name in sorted(uploaded):
-                    shutil.copyfile(downloaded / name, output / name)
-            else:
-                for name in sorted(uploaded):
-                    if digest(downloaded / name) != digest(expected[name]):
-                        raise ValueError(f"Draft asset differs from this build: {name}. Retry with the original packages.")
+            run("gh", "release", "download", tag, "--repo", REPO, "--dir", downloaded)
+            original = asset_fingerprints(downloaded.iterdir())
+            verify_assets(original, state["assets"])
+            packages = [downloaded / pattern.format(version=release) for pattern in PLATFORMS.values()]
+            inventory(packages, release)
+            for name in original:
+                shutil.copyfile(downloaded / name, output / name)
+            expected.update(original)
 
     if interrupted:
         current = release_state(tag)
         require_draft(current, tag)
         if current["assets"] != state["assets"]:
             raise ValueError("Draft assets changed while checking the previous upload")
-        for item in interrupted:
+        for asset_id in interrupted:
             # GitHub can leave an empty placeholder if the upload fails.
-            run("gh", "api", "--method", "DELETE", f"repos/{REPO}/releases/assets/{item['id']}", "--silent")
+            run("gh", "api", "--method", "DELETE", f"repos/{REPO}/releases/assets/{asset_id}", "--silent")
     return [asset for asset in assets if asset.name not in uploaded]
 
 
-def publish(output, assets, release, notes=None, draft=False, create_tag=False):
+def publish(output, assets, release, notes=None, draft=False, create_tag=False, checks_passed=False):
     if shutil.which("gh") is None:
         raise ValueError("Install and authenticate gh before publishing")
     if run("git", "status", "--porcelain", capture=True):
@@ -200,9 +195,12 @@ def publish(output, assets, release, notes=None, draft=False, create_tag=False):
     if not create_tag and run("git", "rev-list", "-n", "1", f"refs/tags/{tag}", capture=True) != commit:
         raise ValueError("The release tag must already exist and point at HEAD")
     state = release_state(tag)
-    if state is not None:
+    resuming = state is not None
+    if resuming:
         require_draft(state, tag)
-    run(sys.executable, ROOT / "scripts/check.py")
+    if not checks_passed:
+        run(sys.executable, ROOT / "scripts/check.py")
+    expected = asset_fingerprints(assets)
     notes_args = ["--notes", INSTALL_NOTICE + ("\n" + notes.read_text() if notes is not None else ""),
                   *([] if notes is not None else ["--generate-notes"])]
     flags = ["--prerelease=false", "--latest=false"]
@@ -216,32 +214,26 @@ def publish(output, assets, release, notes=None, draft=False, create_tag=False):
         run("gh", "release", "create", tag, "--repo", REPO, "--verify-tag", "--draft", "--title", tag, *flags, *notes_args)
         missing = assets
     else:
-        missing = resume_assets(state, tag, output, assets, release)
-        require_draft(release_state(tag), tag)
+        missing = resume_assets(state, tag, output, assets, expected, release)
+        if missing:
+            require_draft(release_state(tag), tag)
     if missing:
         run("gh", "release", "upload", tag, "--repo", REPO, *missing)
-        with tempfile.TemporaryDirectory(prefix="quiet-release-check-") as temp:
-            downloaded = Path(temp)
-            run("gh", "release", "download", tag, "--repo", REPO, "--dir", downloaded)
-            verify_downloads(output, downloaded)
+    state = release_state(tag)
+    require_draft(state, tag)
+    verify_assets(expected, state["assets"])
     if draft:
         print(f"Verified draft: {BASE}/tag/{tag}")
         return
     # Everything is present and verified before the release becomes public.
-    if state is not None:
-        require_draft(release_state(tag), tag)
-        if remote_tag_commit(tag) != commit:
-            raise ValueError("The remote release tag must also point at HEAD")
+    if resuming and remote_tag_commit(tag) != commit:
+        raise ValueError("The remote release tag must also point at HEAD")
     flags = ["--prerelease=false", "--latest=true"]
     run("gh", "release", "edit", tag, "--repo", REPO, "--draft=false", *flags)
-    state = json.loads(run("gh", "release", "view", tag, "--repo", REPO, "--json", "tagName,isDraft,isPrerelease", capture=True))
-    if state.get("tagName") != tag or state.get("isDraft") is not False or state.get("isPrerelease") is not False:
+    state = release_state(tag)
+    if state is None or state.get("tagName") != tag or state.get("isDraft") is not False or state.get("isPrerelease") is not False:
         raise ValueError("The published release must be public and not a prerelease")
-    with tempfile.TemporaryDirectory(prefix="quiet-public-check-") as temp:
-        downloaded = Path(temp)
-        for asset in assets:
-            https_download(f"{BASE}/download/{tag}/{asset.name}", downloaded / asset.name, asset.stat().st_size)
-        verify_downloads(output, downloaded)
+    verify_assets(expected, state["assets"])
     print(f"Published and verified: {BASE}/tag/{tag}")
 
 
@@ -257,12 +249,15 @@ def main():
     mode.add_argument("--publish", type=Path, metavar="NEW_DIRECTORY", help="Prepare assets, upload a verified draft, then publish")
     parser.add_argument("--draft", action="store_true", help="With --publish, leave the verified release as a draft")
     parser.add_argument("--create-tag", action="store_true", help="With --publish, create the release tag at HEAD if missing")
+    parser.add_argument("--checks-passed", action="store_true", help="With --publish, reuse checks already run for this commit")
     parser.add_argument("--notes", type=Path, help="Release notes file; omit to generate notes with GitHub")
     args = parser.parse_args()
     if args.draft and not args.publish:
         raise ValueError("--draft requires --publish")
     if args.create_tag and not args.publish:
         raise ValueError("--create-tag requires --publish")
+    if args.checks_passed and not args.publish:
+        raise ValueError("--checks-passed requires --publish")
     release = version()
     items = inventory(args.packages, release)
     if args.dry_run:
@@ -275,7 +270,7 @@ def main():
     print(f"Prepared {len(assets)} assets in {output}")
     if args.publish:
         publish(output, assets, release, args.notes.resolve() if args.notes is not None else None,
-                draft=args.draft, create_tag=args.create_tag)
+                draft=args.draft, create_tag=args.create_tag, checks_passed=args.checks_passed)
 
 
 if __name__ == "__main__":

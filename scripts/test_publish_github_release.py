@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Release safety checks; all packages and uploads are isolated test fixtures."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -19,9 +20,6 @@ SPEC.loader.exec_module(release)
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
-        state = patch.object(release, "release_state", return_value=None)
-        state.start()
-        self.addCleanup(state.stop)
         self.temp = tempfile.TemporaryDirectory(prefix="quiet release 中文 ")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -31,6 +29,11 @@ class ReleaseTests(unittest.TestCase):
             path = self.root / pattern.format(version=self.version)
             path.write_bytes(platform.encode())
             self.packages.append(path)
+
+    def release_state(self, assets, draft=True):
+        return {"tagName": f"v{self.version}", "isDraft": draft, "isPrerelease": False,
+                "assets": [{"name": path.name, "state": "uploaded", "size": path.stat().st_size,
+                            "digest": f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}"} for path in assets]}
 
     def test_dry_run_is_read_only_and_requires_all_platforms(self):
         before = {p.name: p.read_bytes() for p in self.root.iterdir()}
@@ -57,12 +60,14 @@ class ReleaseTests(unittest.TestCase):
         notes = self.root / "notes.md"
         notes.write_text("Release notes")
         output = self.root / "prepared"
-        for selected, create_tag in [(None, False), (notes, True)]:
+        for selected, create_tag, checks_passed in [(None, False, False), (notes, True, True)]:
             command = ["publish-github-release.py", "--publish", str(output), "--draft"]
             if selected is not None:
                 command.extend(["--notes", str(selected)])
             if create_tag:
                 command.append("--create-tag")
+            if checks_passed:
+                command.append("--checks-passed")
             command.extend(map(str, self.packages))
             with patch.object(sys, "argv", command), patch.object(release, "prepare", return_value=[]) as prepare, \
                     patch.object(release, "publish") as publish:
@@ -70,7 +75,7 @@ class ReleaseTests(unittest.TestCase):
             prepare.assert_called_once()
             publish.assert_called_once_with(output.resolve(), [], self.version,
                                             selected.resolve() if selected is not None else None,
-                                            draft=True, create_tag=create_tag)
+                                            draft=True, create_tag=create_tag, checks_passed=checks_passed)
 
     def test_remote_tag_resolves_annotated_tag(self):
         tag = f"v{self.version}"
@@ -92,11 +97,10 @@ class ReleaseTests(unittest.TestCase):
                 commands.append(args)
                 if args == ("git", "rev-parse", "HEAD"):
                     return commit
-                if args[:3] == ("gh", "release", "download"):
-                    shutil.copytree(output, Path(args[args.index("--dir") + 1]), dirs_exist_ok=True)
 
             with patch.object(release, "run", side_effect=run), patch.object(release.shutil, "which", return_value="gh"), \
-                    patch.object(release, "remote_tag_commit", return_value=remote_commit):
+                    patch.object(release, "remote_tag_commit", return_value=remote_commit), \
+                    patch.object(release, "release_state", side_effect=[None, self.release_state(assets)]):
                 if remote_commit == "different-commit":
                     with self.assertRaisesRegex(ValueError, "remote release tag"):
                         release.publish(output, assets, self.version, draft=True, create_tag=True)
@@ -119,7 +123,9 @@ class ReleaseTests(unittest.TestCase):
         output.mkdir()
         asset = output / "package.zip"
         asset.write_text("expected package")
-        for corrupt in [False, True]:
+        correct = self.release_state([asset])["assets"][0]
+        for metadata in [[], [{**correct, "digest": "sha256:wrong"}], [{**correct, "size": 0}],
+                         [{**correct, "digest": None}], [{**correct, "state": "starter"}], [correct, correct]]:
             commands = []
 
             def run(*args, capture=False):
@@ -128,13 +134,11 @@ class ReleaseTests(unittest.TestCase):
                     return ""
                 if capture:
                     return "release-commit"
-                if args[:3] == ("gh", "release", "download") and corrupt:
-                    destination = Path(args[args.index("--dir") + 1])
-                    (destination / asset.name).write_text("tampered package")
-
+            state = {**self.release_state([asset]), "assets": metadata}
             with patch.object(release, "run", side_effect=run), patch.object(release.shutil, "which", return_value="gh"), \
-                    patch.object(release, "remote_tag_commit", return_value="release-commit"):
-                with self.assertRaises(ValueError):
+                    patch.object(release, "remote_tag_commit", return_value="release-commit"), \
+                    patch.object(release, "release_state", side_effect=[None, state]):
+                with self.assertRaisesRegex(ValueError, "Uploaded"):
                     release.publish(output, [asset], self.version)
             self.assertTrue(any(c[:3] == ("gh", "release", "create") and "--draft" in c for c in commands))
             self.assertFalse(any(c[:3] == ("gh", "release", "edit") for c in commands))
@@ -142,29 +146,25 @@ class ReleaseTests(unittest.TestCase):
     def test_resume_uploads_only_missing_assets_and_repairs_empty_upload_placeholder(self):
         output = self.root / "resume"
         assets = release.prepare(release.inventory(self.packages, self.version), output)
-        tag = f"v{self.version}"
-        uploaded = {assets[0].name: assets[0].read_bytes()}
-        starter = {"name": assets[1].name, "state": "starter", "size": 0, "id": 12}
+        uploaded = assets[:1]
+        starter = {"name": assets[1].name, "state": "starter", "size": 0, "id": "RA_test",
+                   "apiUrl": f"https://api.github.com/repos/{release.REPO}/releases/assets/12"}
         commands = []
 
         def state(_):
-            metadata = [{"name": name, "state": "uploaded"} for name in uploaded]
+            current = self.release_state(uploaded)
             if starter:
-                metadata.append(dict(starter))
-            return {"tagName": tag, "isDraft": True, "isPrerelease": False, "assets": metadata}
+                current["assets"].append(dict(starter))
+            return current
 
         def run(*args, capture=False):
             commands.append(args)
             if args == ("git", "rev-parse", "HEAD"):
                 return "release-commit"
-            if args[:3] == ("gh", "release", "download"):
-                destination = Path(args[args.index("--dir") + 1])
-                for name, data in uploaded.items():
-                    (destination / name).write_bytes(data)
             if args[:3] == ("gh", "release", "upload"):
                 self.assertEqual(list(args[6:]), assets[1:])
                 self.assertFalse(starter)
-                uploaded.update({asset.name: asset.read_bytes() for asset in args[6:]})
+                uploaded.extend(args[6:])
             if args[:4] == ("gh", "api", "--method", "DELETE"):
                 self.assertTrue(args[4].endswith("/12"))
                 starter.clear()
@@ -172,9 +172,8 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(release, "run", side_effect=run), patch.object(release.shutil, "which", return_value="gh"), \
                 patch.object(release, "remote_tag_commit", return_value="release-commit"), patch.object(release, "release_state", side_effect=state):
             release.publish(output, assets, self.version, draft=True, create_tag=True)
-        self.assertEqual(set(uploaded), {asset.name for asset in assets})
-        self.assertFalse(any(c[:3] == ("gh", "release", "create") for c in commands))
-        self.assertFalse(any(c[:3] == ("gh", "release", "edit") for c in commands))
+        self.assertEqual(uploaded, assets)
+        self.assertEqual([c[2] for c in commands if c[:2] == ("gh", "release")], ["upload"])
 
     def test_complete_draft_is_promoted_with_its_original_packages(self):
         original = self.root / "original"
@@ -182,9 +181,7 @@ class ReleaseTests(unittest.TestCase):
         self.packages[0].write_bytes(b"different rebuild")
         output = self.root / "rebuilt"
         assets = release.prepare(release.inventory(self.packages, self.version), output)
-        tag = f"v{self.version}"
-        state = {"tagName": tag, "isDraft": True, "isPrerelease": False,
-                 "assets": [{"name": asset.name, "state": "uploaded"} for asset in old_assets]}
+        state = self.release_state(old_assets)
         commands = []
 
         def run(*args, capture=False):
@@ -193,21 +190,20 @@ class ReleaseTests(unittest.TestCase):
                 return "release-commit"
             if args[:3] == ("gh", "release", "download"):
                 shutil.copytree(original, Path(args[args.index("--dir") + 1]), dirs_exist_ok=True)
-            if args[:3] == ("gh", "release", "view"):
-                return json.dumps({**state, "isDraft": False})
-
-        def download(_url, path, _limit):
-            shutil.copyfile(original / path.name, path)
+            if args[:3] == ("gh", "release", "edit"):
+                state["isDraft"] = False
 
         with patch.object(release, "run", side_effect=run), patch.object(release.shutil, "which", return_value="gh"), \
-                patch.object(release, "remote_tag_commit", return_value="release-commit"), patch.object(release, "release_state", return_value=state), \
-                patch.object(release, "https_download", side_effect=download):
+                patch.object(release, "remote_tag_commit", return_value="release-commit"), patch.object(release, "release_state", return_value=state):
             release.publish(output, assets, self.version, create_tag=True)
-            release.verify_downloads(original, output)
-            self.assertFalse(any(c[:3] == ("gh", "release", "upload") for c in commands))
-            self.assertTrue(any(c[:3] == ("gh", "release", "edit") for c in commands))
+            for asset in assets:
+                self.assertEqual(asset.read_bytes(), (original / asset.name).read_bytes())
+            self.assertEqual([c[2] for c in commands if c[:2] == ("gh", "release")], ["download", "edit"])
             commands.clear()
-            state["isDraft"] = False
+            state["isDraft"] = True
+            release.publish(output, assets, self.version, create_tag=True)
+            self.assertEqual([c[2] for c in commands if c[:2] == ("gh", "release")], ["edit"])
+            commands.clear()
             with self.assertRaisesRegex(ValueError, "must be a stable draft"):
                 release.publish(output, assets, self.version, create_tag=True)
             self.assertFalse(any(c[0] == "gh" for c in commands))
@@ -247,35 +243,25 @@ class ReleaseTests(unittest.TestCase):
         assets = release.prepare(release.inventory(packages, self.version), output)
         notes = self.root / "notes.md"
         notes.write_text("Test version changes")
-        for draft, corrupt in [(True, False), (False, False), (False, True)]:
+        for draft, checks_passed in [(True, True), (False, True), (False, False)]:
             commands = []
 
             def run(*args, capture=False):
                 commands.append(tuple(map(str, args)))
                 if args[:3] == ("git", "status", "--porcelain"):
                     return ""
-                if args[:3] == ("gh", "release", "view"):
-                    return json.dumps({"tagName": f"v{self.version}", "isDraft": False, "isPrerelease": False})
                 if capture:
                     return "release-commit"
-                if args[:3] == ("gh", "release", "download"):
-                    destination = Path(args[args.index("--dir") + 1])
-                    shutil.copytree(output, destination, dirs_exist_ok=True)
-                    if corrupt:
-                        (destination / assets[0].name).write_bytes(b"corrupt")
 
-            def download(url, path, limit):
-                self.assertNotIn("/latest/", url)
-                shutil.copyfile(output / path.name, path)
-
+            states = [None, self.release_state(assets)]
+            if not draft:
+                states.append(self.release_state(assets, draft=False))
             with patch.object(release, "run", side_effect=run), patch.object(release.shutil, "which", return_value="gh"), \
                     patch.object(release, "remote_tag_commit", return_value="release-commit"), \
-                    patch.object(release, "https_download", side_effect=download) as public_download:
-                if corrupt:
-                    with self.assertRaisesRegex(ValueError, "differs"):
-                        release.publish(output, assets, self.version, notes, draft=draft)
-                else:
-                    release.publish(output, assets, self.version, notes, draft=draft)
+                    patch.object(release, "release_state", side_effect=states) as release_state:
+                release.publish(output, assets, self.version, notes, draft=draft, checks_passed=checks_passed)
+            self.assertEqual(release_state.call_count, len(states))
+            self.assertEqual((sys.executable, str(release.ROOT / "scripts/check.py")) in commands, not checks_passed)
             create = next(c for c in commands if c[:3] == ("gh", "release", "create"))
             self.assertIn("--prerelease=false", create)
             self.assertIn("--latest=false", create)
@@ -284,36 +270,34 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("ad-hoc", body)
             self.assertIn(notes.read_text(), body)
             edits = [c for c in commands if c[:3] == ("gh", "release", "edit")]
-            self.assertEqual(len(edits), int(not draft and not corrupt))
+            self.assertEqual(len(edits), int(not draft))
             if edits:
                 self.assertIn("--prerelease=false", edits[0])
                 self.assertIn("--latest=true", edits[0])
-            self.assertEqual(public_download.call_count, len(assets) if not draft and not corrupt else 0)
+            actions = [c[2] for c in commands if c[:2] == ("gh", "release")]
+            self.assertEqual(actions, ["create", "upload"] if draft else ["create", "upload", "edit"])
         with self.assertRaises(FileExistsError):
             release.prepare(release.inventory(packages, self.version), output)
 
     def test_publish_rejects_draft_or_prerelease_metadata(self):
         output = self.root / "assets"
         assets = release.prepare(release.inventory(self.packages, self.version), output)
-        for field, value in [("isDraft", True), ("isPrerelease", True), ("tagName", "v0.0.0")]:
-            state = {"tagName": f"v{self.version}", "isDraft": False, "isPrerelease": False, field: value}
+        for field, value, message in [("isDraft", True, "public and not a prerelease"),
+                                      ("isPrerelease", True, "public and not a prerelease"),
+                                      ("tagName", "v0.0.0", "public and not a prerelease"), ("assets", [], "incomplete")]:
+            state = {**self.release_state(assets, draft=False), field: value}
 
             def run(*args, capture=False):
                 if args[:3] == ("git", "status", "--porcelain"):
                     return ""
-                if args[:3] == ("gh", "release", "view"):
-                    return json.dumps(state)
                 if capture:
                     return "release-commit"
-                if args[:3] == ("gh", "release", "download"):
-                    shutil.copytree(output, Path(args[args.index("--dir") + 1]), dirs_exist_ok=True)
 
             with patch.object(release, "run", side_effect=run), patch.object(release.shutil, "which", return_value="gh"), \
                     patch.object(release, "remote_tag_commit", return_value="release-commit"), \
-                    patch.object(release, "https_download") as download:
-                with self.assertRaisesRegex(ValueError, "public and not a prerelease"):
+                    patch.object(release, "release_state", side_effect=[None, self.release_state(assets), state]):
+                with self.assertRaisesRegex(ValueError, message):
                     release.publish(output, assets, self.version)
-            download.assert_not_called()
 
 
 if __name__ == "__main__":

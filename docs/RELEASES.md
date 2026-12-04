@@ -30,7 +30,7 @@ Quiet.md 的所有平台都从 [GitHub Releases](https://github.com/iuxt/quiet-m
 
 macOS 使用 ad-hoc 签名，跳过 Apple 公证；Windows 安装包未签名。每个平台附带 SHA-256 校验文件，共 8 项资产。校验文件用于检查下载完整性。macOS 和 Windows 可能显示系统安全提示。
 
-发布任务创建 tag 和草稿、上传全部资产，再重新下载并逐项比较名称、大小和 SHA-256，通过后公开为正式 Release，并标记 Latest。公开后确认不是草稿或 Pre-release，再次验证下载；失败时保留已发布版本供维护者检查，不擅自删除或覆盖。只有最终发布任务使用 GitHub 自动提供的 `GITHUB_TOKEN` 写入 tag 和 Release。
+各平台在打包前运行完整检查，发布任务复用同一提交的检查结果。发布任务创建 tag 和草稿、上传资产，然后逐项比较 GitHub 返回的资产名称、大小和 SHA-256。校验通过后公开为正式 Release 并标记 Latest，再复核发布状态与资产信息。只有在恢复完整草稿且它与本次构建产物不同时，脚本才会回下载草稿原包。只有最终发布任务使用 GitHub 自动提供的 `GITHUB_TOKEN` 写入 tag 和 Release。
 
 ## 本地准备与发布
 
@@ -43,7 +43,7 @@ python3 scripts/publish-github-release.py --prepare dist/test-assets <arm64-unsi
 
 `--dry-run` 只检查本地文件，不写文件、不联网；`--prepare` 在新的输出目录中生成 8 项资产，拒绝覆盖已有目录。有随包的 SHA-256 时先验证其内容。
 
-选择本地发布时，应先停用自动 Release 工作流，避免争用同一个版本。安装并登录 `gh`，将版本提交推送到 `main`，保持工作区干净，再运行 `python3 scripts/version.py release` 创建并推送版本 tag。将 `--prepare` 改成 `--publish` 即可运行完整检查、上传并验证草稿、公开并复核下载。可选 `--draft` 保留已验证的草稿，`--notes docs/releases/<version>.md` 使用指定版本说明，省略时由 GitHub 生成。
+选择本地发布时，应先停用自动 Release 工作流，避免争用同一个版本。安装并登录支持读取资产 SHA-256 的 `gh`，将版本提交推送到 `main`，保持工作区干净，再运行 `python3 scripts/version.py release` 创建并推送版本 tag。将 `--prepare` 改成 `--publish` 即可运行完整检查、上传并验证草稿、公开并复核资产信息。可选 `--draft` 保留已验证的草稿，`--notes docs/releases/<version>.md` 使用指定版本说明，省略时由 GitHub 生成。
 
 平台打包脚本仍支持系统代码签名和 macOS 公证；这些选项用于平台安装与分发。
 
