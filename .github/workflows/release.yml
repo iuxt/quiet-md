@@ -182,6 +182,7 @@ jobs:
       - name: Publish verified stable release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG_TOKEN: ${{ secrets.RELEASE_TAG_TOKEN }}
           RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
           PUBLISH_RELEASE: ${{ github.event_name == 'push' || inputs.publish }}
         run: |
@@ -200,7 +201,9 @@ jobs:
               command.extend(['--notes', str(notes)])
           if os.environ['PUBLISH_RELEASE'] != 'true':
               command.append('--draft')
-          subprocess.run(command + [str(matches[0]) for matches in paths], check=True)
+          result = subprocess.run(command + [str(matches[0]) for matches in paths])
+          if result.returncode:
+              sys.exit(result.returncode)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               status = 'Published stable release' if os.environ['PUBLISH_RELEASE'] == 'true' else 'Verified release draft'
               summary.write(f'{status}: https://github.com/iuxt/quiet-md/releases/tag/v{version}\n')

@@ -69,13 +69,15 @@ class ReleaseTests(unittest.TestCase):
             if checks_passed:
                 command.append("--checks-passed")
             command.extend(map(str, self.packages))
-            with patch.object(sys, "argv", command), patch.object(release, "prepare", return_value=[]) as prepare, \
+            with patch.object(sys, "argv", command), patch.dict(os.environ, {"RELEASE_TAG_TOKEN": "tag-token"}), \
+                    patch.object(release, "prepare", return_value=[]) as prepare, \
                     patch.object(release, "publish") as publish:
                 release.main()
+                self.assertNotIn("RELEASE_TAG_TOKEN", os.environ)
             prepare.assert_called_once()
             publish.assert_called_once_with(output.resolve(), [], self.version,
                                             selected.resolve() if selected is not None else None,
-                                            draft=True, create_tag=create_tag, checks_passed=checks_passed)
+                                            draft=True, create_tag=create_tag, checks_passed=checks_passed, tag_token="tag-token")
 
     def test_remote_tag_resolves_annotated_tag(self):
         tag = f"v{self.version}"
@@ -90,7 +92,7 @@ class ReleaseTests(unittest.TestCase):
         commit = "release-commit"
         output = self.root / "assets"
         assets = release.prepare(release.inventory(self.packages, self.version), output)
-        for remote_commit in [None, commit, "different-commit"]:
+        for remote_commit, after_create in [(None, commit), (None, "different-commit"), (commit, None), ("different-commit", None)]:
             commands = []
 
             def run(*args, capture=False):
@@ -98,25 +100,49 @@ class ReleaseTests(unittest.TestCase):
                 if args == ("git", "rev-parse", "HEAD"):
                     return commit
 
+            def create_tag(*args):
+                commands.append(("create tag", *args))
+
+            commits = [remote_commit, after_create] if remote_commit is None else [remote_commit]
             with patch.object(release, "run", side_effect=run), patch.object(release.shutil, "which", return_value="gh"), \
-                    patch.object(release, "remote_tag_commit", return_value=remote_commit), \
+                    patch.object(release, "remote_tag_commit", side_effect=commits), \
+                    patch.object(release, "create_remote_tag", side_effect=create_tag), \
                     patch.object(release, "release_state", side_effect=[None, self.release_state(assets)]):
-                if remote_commit == "different-commit":
+                if "different-commit" in commits:
                     with self.assertRaisesRegex(ValueError, "remote release tag"):
-                        release.publish(output, assets, self.version, draft=True, create_tag=True)
+                        release.publish(output, assets, self.version, draft=True, create_tag=True, tag_token="tag-token")
                     self.assertFalse(any(command[0] == "gh" for command in commands))
                     continue
-                release.publish(output, assets, self.version, draft=True, create_tag=True)
+                release.publish(output, assets, self.version, draft=True, create_tag=True, tag_token="tag-token")
             create = next(command for command in commands if command[:3] == ("gh", "release", "create"))
             self.assertIn("--verify-tag", create)
-            tag_writes = [command for command in commands if command[:2] == ("gh", "api")]
+            tag_writes = [command for command in commands if command[0] == "create tag"]
             if remote_commit is None:
-                self.assertEqual(tag_writes, [("gh", "api", "--method", "POST", f"repos/{release.REPO}/git/refs", "--silent",
-                                               "--raw-field", f"ref=refs/tags/{tag}", "--raw-field", f"sha={commit}")])
+                self.assertEqual(tag_writes, [("create tag", tag, commit, "tag-token")])
                 self.assertLess(commands.index((sys.executable, release.ROOT / "scripts/check.py")), commands.index(tag_writes[0]))
                 self.assertLess(commands.index(tag_writes[0]), commands.index(create))
             else:
                 self.assertEqual(tag_writes, [])
+
+    def test_tag_api_uses_the_configured_token_only_for_the_ref_write(self):
+        tag = f"v{self.version}"
+        commit = "release-commit"
+        error = "gh: Resource not accessible by integration (HTTP 403)\n"
+        args = ["gh", "api", "--method", "POST", f"repos/{release.REPO}/git/refs", "--silent",
+                "--raw-field", f"ref=refs/tags/{tag}", "--raw-field", f"sha={commit}"]
+        with patch.dict(os.environ, {"GH_TOKEN": "actions-token"}):
+            for token, status, message in [(None, 1, "rerun the failed job"), ("tag-token", 1, "Workflows write"),
+                                           (None, 0, None), ("tag-token", 0, None)]:
+                result = subprocess.CompletedProcess(args, status, stderr=error if status else "")
+                with patch.object(release.subprocess, "run", return_value=result) as api:
+                    if message is None:
+                        release.create_remote_tag(tag, commit, token)
+                    else:
+                        with self.assertRaisesRegex(ValueError, f"{tag} at {commit}.*{message}"):
+                            release.create_remote_tag(tag, commit, token)
+                api.assert_called_once_with(args, cwd=release.ROOT, env={**os.environ, "GH_TOKEN": token} if token else None,
+                                            encoding="utf-8", capture_output=True)
+                self.assertEqual(os.environ["GH_TOKEN"], "actions-token")
 
     def test_missing_or_corrupt_uploaded_asset_keeps_release_draft(self):
         output = self.root / "assets"

@@ -8,6 +8,7 @@ Dry-run is read-only. --prepare writes eight assets into a new directory.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -125,6 +126,20 @@ def remote_tag_commit(tag):
     return refs.get(ref + "^{}", refs.get(ref))
 
 
+def create_remote_tag(tag, commit, token):
+    args = ["gh", "api", "--method", "POST", f"repos/{REPO}/git/refs", "--silent",
+            "--raw-field", f"ref=refs/tags/{tag}", "--raw-field", f"sha={commit}"]
+    env = {**os.environ, "GH_TOKEN": token} if token else None
+    result = subprocess.run(args, cwd=ROOT, env=env, encoding="utf-8", capture_output=True)
+    if result.returncode == 0:
+        return
+    detail = result.stderr.strip() or f"gh exited with status {result.returncode}"
+    if "(HTTP 403)" in detail:
+        detail += (". Check RELEASE_TAG_TOKEN repository access, Contents and Workflows write permissions, and tag rules."
+                   if token else ". Configure RELEASE_TAG_TOKEN or push the tag at this exact commit and rerun the failed job.")
+    raise ValueError(f"Could not create tag {tag} at {commit}: {detail}")
+
+
 def release_state(tag):
     args = ["gh", "release", "view", tag, "--repo", REPO, "--json", "tagName,isDraft,isPrerelease,assets"]
     result = subprocess.run(args, cwd=ROOT, encoding="utf-8", capture_output=True)
@@ -185,7 +200,7 @@ def resume_assets(state, tag, output, assets, expected, release):
     return [asset for asset in assets if asset.name not in uploaded]
 
 
-def publish(output, assets, release, notes=None, draft=False, create_tag=False, checks_passed=False):
+def publish(output, assets, release, notes=None, draft=False, create_tag=False, checks_passed=False, tag_token=None):
     if shutil.which("gh") is None:
         raise ValueError("Install and authenticate gh before publishing")
     if run("git", "status", "--porcelain", capture=True):
@@ -195,8 +210,7 @@ def publish(output, assets, release, notes=None, draft=False, create_tag=False, 
     if not create_tag and run("git", "rev-list", "-n", "1", f"refs/tags/{tag}", capture=True) != commit:
         raise ValueError("The release tag must already exist and point at HEAD")
     state = release_state(tag)
-    resuming = state is not None
-    if resuming:
+    if state is not None:
         require_draft(state, tag)
     if not checks_passed:
         run(sys.executable, ROOT / "scripts/check.py")
@@ -206,9 +220,9 @@ def publish(output, assets, release, notes=None, draft=False, create_tag=False, 
     flags = ["--prerelease=false", "--latest=false"]
     tagged_commit = remote_tag_commit(tag)
     if tagged_commit is None and create_tag and state is None:
-        run("gh", "api", "--method", "POST", f"repos/{REPO}/git/refs", "--silent",
-            "--raw-field", f"ref=refs/tags/{tag}", "--raw-field", f"sha={commit}")
-    elif tagged_commit != commit:
+        create_remote_tag(tag, commit, tag_token)
+        tagged_commit = remote_tag_commit(tag)
+    if tagged_commit != commit:
         raise ValueError("The remote release tag must also point at HEAD")
     if state is None:
         run("gh", "release", "create", tag, "--repo", REPO, "--verify-tag", "--draft", "--title", tag, *flags, *notes_args)
@@ -226,7 +240,7 @@ def publish(output, assets, release, notes=None, draft=False, create_tag=False, 
         print(f"Verified draft: {BASE}/tag/{tag}")
         return
     # Everything is present and verified before the release becomes public.
-    if resuming and remote_tag_commit(tag) != commit:
+    if remote_tag_commit(tag) != commit:
         raise ValueError("The remote release tag must also point at HEAD")
     flags = ["--prerelease=false", "--latest=true"]
     run("gh", "release", "edit", tag, "--repo", REPO, "--draft=false", *flags)
@@ -238,6 +252,7 @@ def publish(output, assets, release, notes=None, draft=False, create_tag=False, 
 
 
 def main():
+    tag_token = os.environ.pop("RELEASE_TAG_TOKEN", None)
     # Windows redirected stdout may use a legacy code page; paths can be Unicode.
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
@@ -270,7 +285,7 @@ def main():
     print(f"Prepared {len(assets)} assets in {output}")
     if args.publish:
         publish(output, assets, release, args.notes.resolve() if args.notes is not None else None,
-                draft=args.draft, create_tag=args.create_tag, checks_passed=args.checks_passed)
+                draft=args.draft, create_tag=args.create_tag, checks_passed=args.checks_passed, tag_token=tag_token)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,16 @@ Quiet.md 的所有平台都从 [GitHub Releases](https://github.com/iuxt/quiet-m
 
 发布任务中断后，可重跑失败的任务并复用原构建产物。同一 tag 和提交的草稿会校验已有资产，只补传缺失资产。已有完整草稿时，重新勾选 `publish` 运行会校验并公开草稿中的原安装包。已公开的 Release 和已有 tag 继续受保护。
 
+### 创建 tag 时遇到 HTTP 403
+
+发布任务默认使用 `GITHUB_TOKEN`。如果构建期间 `main` 前进，GitHub 为旧提交创建 tag 时可能要求 `Workflows: write`，尤其是两个提交的 `.github/workflows/` 有差异时。内置令牌无法获得这项权限。可在仓库 **Settings → Secrets and variables → Actions** 中添加 `RELEASE_TAG_TOKEN`。使用仅限 `iuxt/quiet-md` 的 fine-grained PAT，授予 **Contents** 和 **Workflows** 的 **Read and write** 权限。该令牌仅用于创建缺失的 tag，Release 草稿、上传和公开仍使用内置令牌。[GitHub 创建引用权限](https://docs.github.com/en/rest/git/refs#create-a-reference)
+
+已失败的旧运行会沿用原工作流。有仓库写权限的维护者可以先把缺失的版本 tag 推到失败运行实际构建的 SHA，再在该运行中选择 **Re-run failed jobs**，复用尚未过期的构建产物。下面的 `<build-sha>` 和 `<version>` 取自失败的运行。
+
+```sh
+git push origin <build-sha>:refs/tags/v<version>
+```
+
 ## 安装包
 
 当前安装包不需要付费开发者账号或平台证书：
@@ -30,7 +40,7 @@ Quiet.md 的所有平台都从 [GitHub Releases](https://github.com/iuxt/quiet-m
 
 macOS 使用 ad-hoc 签名，跳过 Apple 公证；Windows 安装包未签名。每个平台附带 SHA-256 校验文件，共 8 项资产。校验文件用于检查下载完整性。macOS 和 Windows 可能显示系统安全提示。
 
-各平台在打包前运行完整检查，发布任务复用同一提交的检查结果。发布任务创建 tag 和草稿、上传资产，然后逐项比较 GitHub 返回的资产名称、大小和 SHA-256。校验通过后公开为正式 Release 并标记 Latest，再复核发布状态与资产信息。只有在恢复完整草稿且它与本次构建产物不同时，脚本才会回下载草稿原包。只有最终发布任务使用 GitHub 自动提供的 `GITHUB_TOKEN` 写入 tag 和 Release。
+各平台在打包前运行完整检查，发布任务复用同一提交的检查结果。发布任务创建 tag 和草稿、上传资产，然后逐项比较 GitHub 返回的资产名称、大小和 SHA-256。校验通过后公开为正式 Release 并标记 Latest，再复核发布状态与资产信息。只有在恢复完整草稿且它与本次构建产物不同时，脚本才会回下载草稿原包。写权限集中在最终发布任务。
 
 ## 本地准备与发布
 
