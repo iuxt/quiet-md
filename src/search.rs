@@ -22,36 +22,19 @@ const SUMMARY_SEP: &str = "\u{a0}\u{a0}\u{a0}";
 /// scrollbar) − row padding 12 / 8 − icon 24 + 10.
 const INFO_W: f32 = 474.;
 
-/// Case-insensitive match position in `hay`, in `hay`'s own byte offsets.
-pub(crate) fn find_ci(hay: &str, needle_lower: &str) -> Option<Range<usize>> {
-    if needle_lower.is_empty() {
-        return None;
-    }
-    let lower = hay.to_lowercase();
-    if lower.len() == hay.len() {
-        let i = lower.find(needle_lower)?;
-        (hay.is_char_boundary(i) && hay.is_char_boundary(i + needle_lower.len())).then(|| i..i + needle_lower.len())
-    } else {
-        let i = hay.find(needle_lower)?;
-        Some(i..i + needle_lower.len())
-    }
-}
-
-/// Every match of `q` in `hay`.
-fn find_all(hay: &str, q: &str) -> Vec<Range<usize>> {
-    let mut out = vec![];
-    let mut at = 0;
-    while let Some(m) = find_ci(&hay[at..], q) {
-        out.push(at + m.start..at + m.end);
-        at += m.end;
-    }
-    out
+/// Match a lowercase term using byte offsets into the original text.
+fn match_ranges<'a>(text: &'a str, lower: &'a str, term: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+    let hay = if lower.len() == text.len() { lower } else { text };
+    hay.match_indices(term).map(|(i, m)| i..i + m.len())
+        .filter(|r| text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
 }
 
 /// Body text from the block holding the first match, with about 16
 /// characters of context before it and the following blocks after it.
-pub(crate) fn snippet(body: &str, q: &str) -> Option<(String, Vec<Range<usize>>)> {
-    let m = find_ci(body, q)?;
+fn snippet(body: &str, terms: &[&str]) -> Option<(String, Vec<Range<usize>>)> {
+    if terms.is_empty() { return None }
+    let lower = body.to_lowercase();
+    let m = terms.iter().filter_map(|term| match_ranges(body, &lower, term).next()).min_by_key(|r| r.start)?;
     let line_start = body[..m.start].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let before: Vec<(usize, char)> = body[line_start..m.start].char_indices().collect();
     let cut = if before.len() > 16 { line_start + before[before.len() - 16].0 } else { line_start };
@@ -72,7 +55,8 @@ pub(crate) fn snippet(body: &str, q: &str) -> Option<(String, Vec<Range<usize>>)
             break;
         }
     }
-    let hits = find_all(&text, q);
+    let lower = text.to_lowercase();
+    let hits = terms.iter().flat_map(|term| match_ranges(&text, &lower, term)).collect();
     Some((text, hits))
 }
 
@@ -183,9 +167,10 @@ pub(crate) fn extra_line(e: &Entry) -> Div {
 }
 
 /// A result's title (13pt semibold, hits in the link colour), summary and extra line.
-pub(crate) fn result_info(e: &Entry, q: &str, summary: Option<(String, Vec<Range<usize>>)>, width: f32, window: &Window) -> Div {
+fn result_info(e: &Entry, terms: &[&str], summary: Option<(String, Vec<Range<usize>>)>, width: f32, window: &Window) -> Div {
     let title = display_title(&e.title);
-    let title_hit = find_ci(&title, q);
+    let lower = title.to_lowercase();
+    let title_hits = terms.iter().filter_map(|term| match_ranges(&title, &lower, term).next()).collect();
     div()
         .flex_1()
         .min_w_0()
@@ -201,7 +186,7 @@ pub(crate) fn result_info(e: &Entry, q: &str, summary: Option<(String, Vec<Range
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .child(ui_text(title).hit(title_hit, Theme::link())),
+                .child(ui_text(title).hits(title_hits, Theme::link())),
         )
         .children(summary.map(|(text, hits)| div().text_size(px(12.)).line_height(px(20.)).child(summary_text(text, hits, width, window))))
         .child(extra_line(e))
@@ -226,8 +211,9 @@ impl SearchCache {
         }
         let stamp = hash.finish();
         if stamp == self.stamp && query == self.query { return self.hits.clone() }
+        let terms: Vec<_> = query.split_whitespace().collect();
         let mut hits = vec![];
-        if query.is_empty() {
+        if terms.is_empty() {
             hits.extend(0..entries.len());
             hits.sort_by_key(|&i| std::cmp::Reverse(entries[i].meta.opened.max(entries[i].meta.modified)));
             hits.truncate(RECENT);
@@ -238,7 +224,8 @@ impl SearchCache {
                 if lower.0 != e.title || !std::sync::Arc::ptr_eq(&lower.1, &e.body) {
                     *lower = (e.title.clone(), e.body.clone(), e.title.to_lowercase(), e.body.to_lowercase());
                 }
-                if lower.2.contains(query) { hits.push(i) } else if lower.3.contains(query) { body.push(i) }
+                if terms.iter().all(|term| lower.2.contains(term)) { hits.push(i) }
+                else if terms.iter().all(|term| lower.2.contains(term) || lower.3.contains(term)) { body.push(i) }
             }
             hits.extend(body);
             if stamp != self.stamp {
@@ -328,7 +315,8 @@ impl Workspace {
     }
 
     fn search_row(&self, e: &Entry, ix: usize, q: &str, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let summary = snippet(&e.body, q);
+        let terms: Vec<_> = q.split_whitespace().collect();
+        let summary = snippet(&e.body, &terms);
         // Result indices match keyboard selection.
         let row = ix;
         div()
@@ -352,7 +340,7 @@ impl Workspace {
             }))
             .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| w.pick_search(row, ev.modifiers().secondary(), window, cx)))
             .child(entry_icon(e))
-            .child(result_info(e, q, summary, INFO_W, window))
+            .child(result_info(e, &terms, summary, INFO_W, window))
     }
 
     pub(crate) fn render_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -503,14 +491,40 @@ mod tests {
     }
 
     #[test]
+    fn search_requires_every_term_in_the_same_document() {
+        use crate::store::{Entry, Meta};
+        let entry = |id: &str, title: &str, body: &str| Entry { id: id.into(), title: title.into(), body: body.into(),
+            meta: Meta::default(), icon: None, reminders: vec![], links: vec![] };
+        let entries = [
+            entry("a", "正文命中", "关键词B 在第一段\n关键词A 在第二段"),
+            entry("b", "关键词A 和关键词B", ""),
+            entry("c", "关键词A", "这里有关键词B"),
+            entry("d", "只有关键词A", ""),
+            entry("e", "另一篇文档", "只有关键词B"),
+            entry("f", "没有空格", "关键词A关键词B"),
+        ];
+        let mut cache = super::SearchCache::default();
+        assert_eq!(*cache.results(&entries, "关键词a  \t\u{3000}关键词b"), [1, 0, 2, 5]);
+        assert!(cache.results(&entries, "关键词a 关键词b 关键词c").is_empty());
+    }
+
+    #[test]
     fn snippet_context() {
-        let (s, r) = snippet("first line\nsome long prefix text before the Needle here\nnext", "needle").unwrap();
+        let (s, r) = snippet("first line\nsome long prefix text before the Needle here\nnext", &["needle"]).unwrap();
         assert_eq!(&s[r[0].clone()], "Needle");
         assert!(s.starts_with('…'));
         assert!(s.ends_with("\u{a0}\u{a0}\u{a0}next"));
-        let (s, r) = snippet("中文内容测试内容", "内容").unwrap();
+        let (s, r) = snippet("中文内容测试内容", &["内容"]).unwrap();
         assert_eq!(r.len(), 2);
         assert_eq!(&s[r[1].clone()], "内容");
-        assert!(snippet("abc", "x").is_none());
+        assert!(snippet("abc", &["x"]).is_none());
+    }
+
+    #[test]
+    fn snippet_starts_at_the_earliest_term_and_highlights_each_term() {
+        let (s, ranges) = snippet("上一段\n先出现词B\n后出现词A", &["词a", "词b"]).unwrap();
+        assert!(s.starts_with("先出现词B"));
+        let hits: Vec<_> = ranges.into_iter().map(|r| &s[r]).collect();
+        assert_eq!(hits, ["词A", "词B"]);
     }
 }

@@ -223,6 +223,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("向上插入", "Insérer au-dessus"),
     ("向下插入", "Insérer en dessous"),
     ("保存", "Enregistrer"),
+    ("上一页", "Page précédente"),
+    ("下一页", "Page suivante"),
     ("关闭", "Fermer"),
     ("缩进和对齐", "Retrait et alignement"),
     ("缩进", "Retrait"),

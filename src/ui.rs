@@ -578,16 +578,16 @@ pub fn is_cjk_punct(ch: char) -> bool {
 pub const CJK_PUNCT_FONT: &str = "PingFang SC";
 
 /// Single-line UI text that keeps full-width punctuation at full width,
-/// with an optional colored range (search hits). Inherits the parent text
+/// with optional colored ranges (search hits). Inherits the parent text
 /// style; honours `text_ellipsis()` against the final width (StyledText
 /// caches its first, unconstrained measurement when nowrap).
 pub struct UiText {
     text: SharedString,
-    hit: Option<(std::ops::Range<usize>, Hsla)>,
+    hits: Option<(Vec<std::ops::Range<usize>>, Hsla)>,
 }
 
 pub fn ui_text(text: impl Into<SharedString>) -> UiText {
-    UiText { text: text.into(), hit: None }
+    UiText { text: text.into(), hits: None }
 }
 
 pub struct UiTextLayout {
@@ -599,14 +599,14 @@ pub struct UiTextLayout {
 }
 
 impl UiText {
-    pub fn hit(mut self, range: Option<std::ops::Range<usize>>, color: Hsla) -> Self {
-        self.hit = range.map(|r| (r, color));
+    pub fn hits(mut self, ranges: Vec<std::ops::Range<usize>>, color: Hsla) -> Self {
+        self.hits = Some((ranges, color));
         self
     }
 
     fn runs(&self, style: &TextStyle) -> Vec<TextRun> {
-        match &self.hit {
-            Some((r, c)) => ui_runs(&self.text, style, std::slice::from_ref(r), *c),
+        match &self.hits {
+            Some((ranges, color)) => ui_runs(&self.text, style, ranges, *color),
             None => ui_runs(&self.text, style, &[], style.color),
         }
     }

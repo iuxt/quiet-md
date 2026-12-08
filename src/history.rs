@@ -20,6 +20,7 @@ use std::collections::HashMap;
 /// The drawer sits inside the note, flush with its right edge.
 pub const DRAWER_W: f32 = 300.;
 pub const BANNER_H: f32 = 40.;
+const PAGE_SIZE: usize = 10;
 
 pub struct HistoryView {
     pub id: String,
@@ -33,6 +34,29 @@ pub struct HistoryView {
     pub delta: HashMap<String, (usize, usize)>,
     pub error: Option<String>,
     pub list_scroll: ScrollHandle,
+    page: usize,
+}
+
+impl HistoryView {
+    fn visible_versions(&self) -> impl Iterator<Item = &Version> {
+        self.versions.iter().filter(|v| !self.named_only || (v.label.is_some() && !v.name.starts_with("git:")))
+    }
+
+    fn page_versions(&self) -> impl Iterator<Item = &Version> {
+        self.visible_versions().skip(self.page * PAGE_SIZE).take(PAGE_SIZE)
+    }
+
+    fn page_count(&self) -> usize {
+        self.visible_versions().count().div_ceil(PAGE_SIZE).max(1)
+    }
+
+    fn set_page(&mut self, page: usize) {
+        let page = page.min(self.page_count() - 1);
+        if self.page != page {
+            self.page = page;
+            self.list_scroll.set_offset(Point::default());
+        }
+    }
 }
 
 /// The live editor state behind a preview, updated by edits in sibling windows.
@@ -115,6 +139,7 @@ impl Workspace {
             delta,
             error: None,
             list_scroll: ScrollHandle::new(),
+            page: 0,
         });
         self.doc_menu = false;
         self.doc_sub = None;
@@ -238,7 +263,19 @@ impl Workspace {
     }
 
     pub fn toggle_history_named(&mut self, cx: &mut Context<Self>) {
-        if let Some(h) = self.history.as_mut() { h.named_only = !h.named_only }
+        if let Some(h) = self.history.as_mut() {
+            h.named_only = !h.named_only;
+            h.page = 0;
+            h.list_scroll.set_offset(Point::default());
+        }
+        cx.notify();
+    }
+
+    fn change_history_page(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(h) = self.history.as_ref() else { return };
+        let page = if next { h.page + 1 } else { h.page.saturating_sub(1) };
+        self.finish_version_rename(true, window, cx);
+        if let Some(h) = self.history.as_mut() { h.set_page(page); }
         cx.notify();
     }
 
@@ -281,6 +318,7 @@ impl Workspace {
             h.versions = versions;
             h.delta = delta;
             h.error = None;
+            h.set_page(h.page);
         }
         match target {
             Some(name) => self.preview_version(&name, window, cx),
@@ -377,8 +415,9 @@ impl Workspace {
         if self.store.set_version_label(&id, &r.name, label.as_deref()).is_err() {
             return self.set_history_error(crate::settings::tr("重命名失败", "Could not rename").to_string(), cx);
         }
-        if let Some(v) = self.history.as_mut().and_then(|h| h.versions.iter_mut().find(|v| v.name == r.name)) {
-            v.label = label;
+        if let Some(h) = self.history.as_mut() {
+            if let Some(v) = h.versions.iter_mut().find(|v| v.name == r.name) { v.label = label; }
+            h.set_page(h.page);
         }
         window.focus(&self.focus);
         cx.notify();
@@ -429,10 +468,11 @@ impl Workspace {
         let h = self.history.as_ref()?;
         let selected = h.selected.clone();
         let renaming = self.version_rename.as_ref().map(|r| (r.name.clone(), r.field.clone()));
-        let visible: Vec<Version> = h.versions.iter().filter(|v| !h.named_only || (v.label.is_some() && !v.name.starts_with("git:"))).cloned().collect();
+        let visible: Vec<_> = h.page_versions().collect();
+        let pages = h.page_count();
         let mut rows: Vec<AnyElement> = vec![];
         let mut day: Option<(i64, u32, u32)> = None;
-        for (i, v) in visible.iter().enumerate() {
+        for (i, v) in (h.page * PAGE_SIZE..).zip(&visible) {
             let key = day_key(v.ms / 1000);
             if day != Some(key) {
                 day = Some(key);
@@ -520,6 +560,10 @@ impl Workspace {
                     })))
             .children(rows);
         let footer = div().flex_none().border_t_1().border_color(Theme::line_divider()).px(px(14.)).py(px(10.)).flex().flex_col().gap(px(6.))
+            .when(pages > 1, |d| d.child(div().flex().items_center().justify_between()
+                .child(self.history_page_button(false, h.page > 0, cx))
+                .child(div().text_size(px(11.)).text_color(Theme::text_caption()).child(format!("{} / {}", h.page + 1, pages)))
+                .child(self.history_page_button(true, h.page + 1 < pages, cx))))
             .when(!self.trash_document, |d| d.child(crate::ui::secondary_button("history-snapshot", crate::settings::tr("保存当前版本", "Save a version"))
                 .w_full()
                 .on_click(cx.listener(|w, _, window, cx| w.save_version_now(window, cx)))))
@@ -556,5 +600,59 @@ impl Workspace {
                 .child(footer)
                 .into_any_element(),
         )
+    }
+
+    fn history_page_button(&self, next: bool, enabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (id, glyph, label) = if next {
+            ("history-next", "chevron-right", crate::settings::tr("下一页", "Next page"))
+        } else { ("history-previous", "chevron-left", crate::settings::tr("上一页", "Previous page")) };
+        div().id(id).flex_none().w(px(28.)).h(px(24.)).flex().items_center().justify_center().rounded(px(5.))
+            .child(crate::editor_ui::icon(glyph, 16., Theme::text_caption()))
+            .when(!enabled, |d| d.opacity(0.4))
+            .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(Theme::fill_hover())).tip(label, None)
+                .on_click(cx.listener(move |w, _, window, cx| w.change_history_page(next, window, cx))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HashMap, HistoryView, ScrollHandle, Version, PAGE_SIZE};
+
+    #[test]
+    fn pages_follow_the_named_filter_and_clamp_after_removal() {
+        let mut history = HistoryView {
+            id: String::new(),
+            versions: (0..=2 * PAGE_SIZE).map(|index| Version {
+                name: if index == 0 { "git:commit".into() } else { index.to_string() },
+                ms: (2 * PAGE_SIZE - index) as u64,
+                size: 0,
+                label: (index <= PAGE_SIZE + 1).then(|| format!("Version {index}")),
+            }).collect(),
+            selected: Some("git:commit".into()),
+            marks: true,
+            named_only: false,
+            delta: HashMap::new(),
+            error: None,
+            list_scroll: ScrollHandle::new(),
+            page: 0,
+        };
+        assert_eq!(history.page_count(), 3);
+        assert_eq!(history.page_versions().count(), PAGE_SIZE);
+        history.set_page(2);
+        assert_eq!(history.page_versions().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["20"]);
+        assert_eq!(history.selected.as_deref(), Some("git:commit"));
+
+        history.named_only = true;
+        history.set_page(0);
+        assert_eq!(history.page_count(), 2);
+        assert_eq!(history.page_versions().next().unwrap().name, "1");
+        history.set_page(1);
+        assert_eq!(history.page_versions().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["11"]);
+
+        history.versions.remove(PAGE_SIZE + 1);
+        history.set_page(history.page);
+        assert_eq!(history.page_count(), 1);
+        assert_eq!(history.page, 0);
+        assert_eq!(history.page_versions().count(), PAGE_SIZE);
     }
 }

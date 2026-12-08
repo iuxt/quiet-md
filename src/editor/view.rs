@@ -54,7 +54,7 @@ pub struct SubPage {
     pub icon: Option<String>,
 }
 
-/// Open slash menu: `trigger` is the byte offset of `/` (or `、`), `start`
+/// Open slash menu: `trigger` is the byte offset of `/`, `start`
 /// the offset right after it; the query is `text[start..caret]`.
 #[derive(Clone, Debug)]
 pub struct Slash {
@@ -670,6 +670,8 @@ impl Editor {
     // ---- slash menu
 
     fn sync_slash(&mut self) {
+        // The IME can select part of the marked text while composing the query.
+        if self.marked.is_some() { return }
         let Some(s) = self.slash.clone() else { return };
         let sel = self.core.sel;
         let text = self.core.text_of(s.block).map(|t| t.text.clone()).unwrap_or_default();
@@ -678,7 +680,7 @@ impl Editor {
             || sel.head.block != s.block
             || sel.head.offset < s.start
             || sel.head.offset > text.len()
-            || !matches!(text.get(s.trigger..s.start), Some("/") | Some("、"))
+            || text.get(s.trigger..s.start) != Some("/")
             || text.get(s.start..sel.head.offset).is_none_or(|q| q.ends_with("  ") || looks_like_url(q));
         if close {
             self.slash = None;
@@ -738,19 +740,18 @@ impl Editor {
         }
     }
 
-    fn maybe_open_slash(&mut self, trigger_len: usize) {
+    fn maybe_open_slash(&mut self, input_len: usize) {
         let h = self.core.sel.head;
-        if h.block == TITLE || self.core.is_code(h.block) || h.offset < trigger_len {
+        if !self.core.sel.is_collapsed() || h.block == TITLE {
             return;
         }
-        if !self.core.kind_of(h.block).is_some_and(|k| k.has_text()) {
-            return;
-        }
-        let trigger = h.offset - trigger_len;
-        let text = &self.core.text_of(h.block).unwrap().text;
+        let Some(block) = self.core.block(h.block).filter(|b| b.kind.has_text() && !matches!(b.kind, BlockKind::Code { .. })) else { return };
+        let Some(trigger) = h.offset.checked_sub(input_len) else { return };
+        let text = &block.text.text;
+        let Some(input) = text.get(trigger..h.offset) else { return };
         let before = &text[..trigger];
-        if before.is_empty() || before.ends_with(char::is_whitespace) {
-            self.slash = Some(Slash { block: h.block, trigger, start: h.offset, selected: 0 });
+        if input.starts_with('/') && !input.contains('\n') && (before.is_empty() || before.ends_with(char::is_whitespace)) {
+            self.slash = Some(Slash { block: h.block, trigger, start: trigger + 1, selected: 0 });
             self.slash_scroll.set_offset(Point::default());
         }
     }
@@ -769,7 +770,7 @@ impl Editor {
             };
         }
         let add = matches!(self.menu, Some(Menu::Add { .. }));
-        if self.slash.is_none() && !add {
+        if (self.slash.is_none() && !add) || (self.slash.is_some() && self.marked.is_some()) {
             return false;
         }
         let grid = self.slash_grid();
@@ -2680,9 +2681,10 @@ impl Editor {
             self.core.markdown_divider();
         }
         self.core.markdown_inline_shortcut();
-        if s == "/" || s == "、" {
+        if s.starts_with('/') {
             self.maybe_open_slash(s.len());
-        } else if let Some(c) = s.chars().last().filter(|c| matches!(c, '@' | '＠')) {
+        }
+        if let Some(c) = s.chars().last().filter(|c| matches!(c, '@' | '＠')) {
             self.maybe_open_mention(c.len_utf8());
         }
         self.toolbar_hidden = true;
@@ -2776,8 +2778,13 @@ impl EntityInputHandler for Editor {
         Some(to16(&t.text, r.start)..to16(&t.text, r.end))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.marked = None;
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((block, range)) = self.marked.take() else { return };
+        if self.core.sel.head == Pos::new(block, range.end) {
+            self.maybe_open_slash(range.len());
+        }
+        self.sync_slash();
+        cx.notify();
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -2837,7 +2844,6 @@ impl EntityInputHandler for Editor {
             let b = from16(&t2, base + ns.end);
             self.core.sel = Selection { anchor: Pos::new(head, a), head: Pos::new(head, b) };
         }
-        self.slash = None;
         self.toolbar_hidden = true;
         self.changed(window, cx);
     }
