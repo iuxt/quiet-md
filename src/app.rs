@@ -148,6 +148,13 @@ pub fn bind_keys(cx: &mut App) {
 /// (重试 / 放弃修改) and quits afterwards. Call it outside any window update
 /// (`cx.defer`): a window on the update stack cannot be asked to save.
 pub fn quit(cx: &mut App) {
+    if let Some(pending) = crate::git::pending_settings(cx) {
+        cx.spawn(async move |cx| {
+            drop(pending.lock().await);
+            let _ = cx.update(quit);
+        }).detach();
+        return;
+    }
     let ready = cx
         .windows()
         .into_iter()
@@ -162,6 +169,13 @@ pub fn quit(cx: &mut App) {
 /// it when it has none, and the app restarts into it. The old library
 /// stays where it is. Call it outside any window update (`cx.defer`).
 pub fn switch_library(root: std::path::PathBuf, cx: &mut App) {
+    if let Some(pending) = crate::git::pending_settings(cx) {
+        cx.spawn(async move |cx| {
+            drop(pending.lock().await);
+            let _ = cx.update(|cx| switch_library(root, cx));
+        }).detach();
+        return;
+    }
     let ready = cx
         .windows()
         .into_iter()

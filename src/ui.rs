@@ -55,12 +55,12 @@ pub fn toast_el(kind: ToastKind, msg: &SharedString, t0: std::time::Instant, win
     let text = if kind == ToastKind::Error {
         div().min_w_0().child(ui_para(msg)).into_any_element()
     } else {
-        ui_text(msg).into_any_element()
+        div().min_w_0().truncate().child(ui_text(msg)).into_any_element()
     };
     let card = div()
         .flex()
         .items_center()
-        .when(kind == ToastKind::Error, |d| d.max_w(vw - px(32.)))
+        .max_w(vw - px(32.))
         .px(px(14.))
         .py(px(10.))
         .rounded(px(12.))

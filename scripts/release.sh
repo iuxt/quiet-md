@@ -3,7 +3,7 @@
 # MACOS_TARGET=x86_64-apple-darwin cross-compiles Intel on Apple Silicon.
 # SIGNING_IDENTITY=- creates an ad-hoc signed, unnotarized test package.
 # SIGNING_IDENTITY=local reuses a private local identity, without notarization.
-# RELEASE_OUT lets build.sh select the package directory before building.
+# RELEASE_OUT lets scripts/build.sh select the package directory before building.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${SIGNING_IDENTITY:?Set SIGNING_IDENTITY to your Developer ID Application identity}"

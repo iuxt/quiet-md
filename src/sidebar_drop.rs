@@ -55,12 +55,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The place a drop goes, for the dialog and the toast.
-    pub(crate) fn drop_place(&self, target: &SidebarDropAt) -> String {
-        target.parent.as_ref().and_then(|t| self.entries.iter().find(|e| &e.id == t)).map(|e| crate::settings::display_title(&e.title))
-            .unwrap_or_else(|| tr("我的文档", "My documents").to_string())
-    }
-
     /// 导入 confirmed: bring it in where it was dropped.
     pub(crate) fn import_dropped(&mut self, paths: Vec<PathBuf>, target: SidebarDropAt, window: &mut Window, cx: &mut Context<Self>) {
         let parent = target.parent.clone();

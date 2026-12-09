@@ -421,7 +421,7 @@ impl Workspace {
                 false,
             ),
             Confirm::Import { paths, target } => {
-                let place = self.drop_place(target);
+                let place = self.import_place(target.parent.as_deref());
                 let what_s = if let [path] = paths.as_slice() {
                     crate::localized_format!("「{}」", "“{}”", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
                 } else { crate::localized_format!("这 {} 项", "these {} items", paths.len()) };

@@ -424,8 +424,18 @@ impl Workspace {
         self.import_paths_then(paths, parent, open, None, window, cx);
     }
 
+    pub(crate) fn import_place(&self, parent: Option<&str>) -> String {
+        parent.and_then(|id| self.entries.iter().find(|e| e.id == id)).map(|e| display_title(&e.title))
+            .unwrap_or_else(|| crate::settings::tr("我的文档", "My documents").to_string())
+    }
+
+    fn show_import_success(&mut self, id: &str, cx: &mut Context<Self>) {
+        let parent = self.entries.iter().find(|e| e.id == id).and_then(|e| e.meta.parent.as_deref());
+        self.show_toast(&crate::localized_format!("已导入到「{}」", "Imported into “{}”", self.import_place(parent)), cx);
+    }
+
     pub(crate) fn import_paths_then(&mut self, paths: &[PathBuf], parent: Option<String>, open: bool, then: Option<Box<dyn FnOnce(&mut Self, &[String])>>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.store.file_task_busy() || self.file_history.busy || self.tree_writes_pending() { return; }
+        if paths.is_empty() || self.store.file_task_busy() || self.file_history.busy || self.tree_writes_pending() { return; }
         let held = std::rc::Rc::new(std::cell::Cell::new(then));
         let (again, retry, later) = (paths.to_vec(), parent.clone(), held.clone());
         if !self.save_before(cx, move |w, window, cx| w.import_paths_then(&again, retry.clone(), open, later.take(), window, cx)) {
@@ -475,9 +485,9 @@ impl Workspace {
                 w.sort();
                 w.remember_file_changes(imported.changes, crate::settings::tr("导入", "Import"));
                 if let Some(then) = then { then(w, &added); }
-                if let Some(id) = imported.last.filter(|_| open) { w.open(&id, window, cx); }
+                if let Some(id) = imported.last.as_deref().filter(|_| open) { w.open(id, window, cx); }
                 if imported.failed { w.show_toast_kind(ToastKind::Error, crate::settings::text("导入失败，请检查文件格式"), cx); }
-                else if w.toast.as_ref().is_some_and(|t| matches!(t.0, ToastKind::Info) && t.1.as_ref() == crate::settings::tr("正在导入…", "Importing…")) { w.toast = None; }
+                else if let Some(id) = imported.last { w.show_import_success(&id, cx); }
                 cx.notify();
             });
         }).detach();
@@ -650,16 +660,16 @@ impl Workspace {
         self.entries = entries;
         self.sort();
         self.remember_file_changes(changes, crate::settings::tr("导入文件夹", "Import folder"));
-        if let Some(id) = top {
-            if let Some(then) = then { then(self, &id); }
-            self.reveal_in_tree(&id);
-            if open { self.open(&id, window, cx); }
+        if let Some(id) = &top {
+            if let Some(then) = then { then(self, id); }
+            self.reveal_in_tree(id);
+            if open { self.open(id, window, cx); }
         }
         if let Err(e) = saved {
             self.show_toast_kind(ToastKind::Error, &crate::localized_format!("导入未能完成：{}", "Import could not finish: {}", crate::settings::diagnostic(&e.to_string())), cx);
         } else if failed > 0 {
             self.show_toast_kind(ToastKind::Error, &crate::localized_format!("有 {failed} 个文件未能导入", "{failed} files could not be imported"), cx);
-        } else if self.toast.as_ref().is_some_and(|t| matches!(t.0, ToastKind::Info) && t.1.as_ref() == crate::settings::tr("正在导入…", "Importing…")) { self.toast = None; }
+        } else if let Some(id) = top { self.show_import_success(&id, cx); }
         cx.notify();
     }
 

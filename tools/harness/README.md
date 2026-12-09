@@ -39,7 +39,7 @@ python3 tools/harness/compare.py tools/harness/examples/menus.txt <旧版二进�
 
 ## 脚本命令
 
-`python3 tools/harness/git_sync.py` 打开临时文档库，验证本地 Git 和 LFS 规则自动初始化，再通过界面保存配置、提交并打开历史，核对 UUID 文件名、元数据、提交对象、令牌和只读预览。脚本离线运行，由应用处理 Git。
+`python3 tools/harness/git_sync.py` 打开临时文档库，验证本地 Git 和 LFS 规则自动初始化、Git 设置自动保存、提交和历史，核对 UUID 文件名、元数据、提交对象、令牌和只读预览。脚本离线运行，由应用处理 Git。
 
 `python3 tools/harness/git_ssh.py` 使用临时 SSH / 自签 TLS 服务器验证自定义端口、加密私钥、known_hosts 校验、LFS CA、上传确认及推送 / 克隆 / 拉取；需要 Python `paramiko`，系统 Git 仅作为测试服务端。
 

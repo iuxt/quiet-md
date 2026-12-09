@@ -173,6 +173,8 @@ impl TextField {
         self.focus.is_focused(window)
     }
 
+    pub(crate) fn is_composing(&self) -> bool { self.marked.is_some() }
+
     fn cursor(&self) -> usize {
         if self.reversed { self.sel.start } else { self.sel.end }
     }
@@ -478,8 +480,8 @@ impl EntityInputHandler for TextField {
         self.marked.as_ref().map(|r| self.range16(r))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.marked = None;
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() { cx.emit(TextFieldEvent::Changed); cx.notify(); }
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, s: &str, _: &mut Window, cx: &mut Context<Self>) {

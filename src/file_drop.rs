@@ -1,6 +1,5 @@
 //! File drops on the library home.
 use crate::app::{View, Workspace};
-use crate::settings::display_title;
 use crate::sidebar_drag::{Fade, Spring};
 use crate::theme::{self, Theme, craft, ca};
 use crate::ui::{icon, ui_text};
@@ -188,8 +187,7 @@ pub(crate) struct FileDrop {
     rise: [Fade; PAPERS],
     /// The pointer's place over the tray (−1…1 each way), which the papers lean toward.
     tilt: Spring<2>,
-    /// Let go: where the files went (None: the top of 我的文档).
-    landed: Option<Option<String>>,
+    landed: bool,
     leaving: bool,
     born: Instant,
     last: Option<Instant>,
@@ -214,14 +212,14 @@ impl FileDrop {
             dip: Fade::new(0., 520., 15.), land: Fade::new(0., 150., 21.), shake: Fade::new(0., 700., 9.),
             // Each paper surfaces a little after the one in front.
             rise: [Fade::new(0., 320., 21.), Fade::new(0., 210., 17.), Fade::new(0., 140., 14.)],
-            tilt: Spring::new([0., 0.]), landed: None, leaving: false, born: Instant::now(), last: None,
+            tilt: Spring::new([0., 0.]), landed: false, leaving: false, born: Instant::now(), last: None,
         }
     }
 
     fn importable(&self) -> usize { self.md + self.xml + self.dirs }
 
     /// The pointer went somewhere else that takes the drop (the sidebar).
-    pub(crate) fn leave(&mut self) { if self.landed.is_none() { self.leaving = true; } }
+    pub(crate) fn leave(&mut self) { if !self.landed { self.leaving = true; } }
 
     /// "2 个 Markdown 文件 · 1 个文件夹".
     fn summary(&self) -> String {
@@ -255,7 +253,7 @@ impl Workspace {
     /// `file_drag_move` from a position and the dragged paths (scripted runs too).
     pub(crate) fn file_drag_at(&mut self, at: Point<Pixels>, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         if self.view != View::Home { return; }
-        let fresh = self.home.file_drop.as_ref().is_none_or(|d| d.landed.is_some());
+        let fresh = self.home.file_drop.as_ref().is_none_or(|d| d.landed);
         if fresh { self.home.file_drop = Some(FileDrop::new(paths)); }
         let over = self.home.doc_bounds.borrow().iter().find(|(_, b)| b.contains(&at)).map(|(id, _)| id.clone());
         let Some(d) = self.home.file_drop.as_mut() else { return };
@@ -284,7 +282,7 @@ impl Workspace {
             return;
         }
         let target = d.over.clone();
-        d.landed = Some(target.clone());
+        d.landed = true;
         d.drop_at = d.at;
         d.land.to = 1.;
         d.dip.v += 5.5;
@@ -296,31 +294,29 @@ impl Workspace {
     }
 
     pub(crate) fn file_drop_over(&self, id: &str) -> bool {
-        self.home.file_drop.as_ref().is_some_and(|d| d.landed.is_none() && !d.leaving && d.importable() > 0 && d.over.as_deref() == Some(id))
+        self.home.file_drop.as_ref().is_some_and(|d| !d.landed && !d.leaving && d.importable() > 0 && d.over.as_deref() == Some(id))
     }
 
     /// The veil and the tray, over the page while files are dragged in.
     pub(crate) fn render_file_drop(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.view != View::Home { self.home.file_drop = None; return None; }
         let dragging = cx.has_active_drag() || crate::devtools::file_drag();
-        let target_title = |w: &Self, id: Option<&String>| id.and_then(|id| w.entries.iter().find(|e| &e.id == id)).map(|e| display_title(&e.title))
-            .unwrap_or_else(|| crate::settings::tr("我的文档", "My documents").to_string());
         let d = self.home.file_drop.as_ref()?;
-        let place = target_title(self, d.landed.clone().flatten().as_ref().or(d.over.as_ref()));
+        let place = self.import_place(d.over.as_deref());
         let d = self.home.file_drop.as_mut()?;
         // The drag went away without a drop here (left the window, or let go elsewhere).
-        if !dragging && d.landed.is_none() { d.leaving = true; }
+        if !dragging && !d.landed { d.leaving = true; }
         let now = Instant::now();
         let dt = d.last.replace(now).map_or(1. / 120., |t| now.duration_since(t).as_secs_f32().min(0.032));
         let reject = d.importable() == 0;
         // Leave the target row visible.
-        let over = d.over.is_some() && !reject && d.landed.as_ref().is_none_or(|t| t.is_some() && *t == d.over);
+        let over = d.over.is_some() && !reject;
         d.show.to = if d.leaving { 0. } else { 1. };
         d.veil.to = if d.leaving { 0. } else if over { 0.12 } else { 1. };
-        d.arm.to = if !reject && !d.leaving && (d.inside || d.landed.is_some()) { 1. } else { 0. };
-        for (i, r) in d.rise.iter_mut().enumerate() { r.to = if d.leaving && d.landed.is_none() { 0. } else { 1. - 0.12 * i as f32 }; }
+        d.arm.to = if !reject && !d.leaving && (d.inside || d.landed) { 1. } else { 0. };
+        for (i, r) in d.rise.iter_mut().enumerate() { r.to = if d.leaving && !d.landed { 0. } else { 1. - 0.12 * i as f32 }; }
         let zone = d.zone.get();
-        d.tilt.target = match zone.filter(|_| d.inside && d.landed.is_none()) {
+        d.tilt.target = match zone.filter(|_| d.inside && !d.landed) {
             Some(z) => [((d.at.x - z.center().x) / (z.size.width / 2.)).clamp(-1., 1.), ((d.at.y - z.center().y) / (z.size.height / 2.)).clamp(-1., 1.)],
             None => [0., 0.],
         };
@@ -328,7 +324,7 @@ impl Workspace {
         d.tilt.step(dt);
         for r in &mut d.rise { r.step(dt); }
         // Landed and settled: the tray goes.
-        if d.landed.is_some() && d.land.p > 0.97 && !d.leaving { d.leaving = true; }
+        if d.landed && d.land.p > 0.97 && !d.leaving { d.leaving = true; }
         if d.leaving && d.show.p < 0.01 && d.veil.p < 0.01 { self.home.file_drop = None; cx.notify(); return None; }
         // The tray breathes while it waits, so it draws every frame while shown.
         window.request_animation_frame();
@@ -368,15 +364,13 @@ impl Workspace {
             .or(d.paths.first()).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let summary = d.summary();
         let record = d.zone.clone();
-        let (at, drop_at, landed, veil_p, shake_x) = (d.at, d.drop_at, d.landed.is_some(), d.veil.p, shake * 18.);
+        let (at, drop_at, landed, veil_p, shake_x) = (d.at, d.drop_at, d.landed, d.veil.p, shake * 18.);
 
         // ---- Elements.
         let accent = Theme::primary();
         let quiet = if reject { 1. } else { 0. };
         let (title, sub) = if reject {
             (crate::settings::tr("这些文件不能导入", "These files can't be imported").to_string(), crate::settings::tr("支持 Markdown、DocxXML 文件和文件夹", "Markdown, DocxXML files and folders are supported").to_string())
-        } else if d.landed.is_some() {
-            (crate::localized_format!("已导入到「{}」", "Imported into “{}”", place), summary)
         } else if over {
             (crate::localized_format!("松手放入「{}」", "Release to put it in “{}”", place), summary)
         } else {
@@ -409,8 +403,8 @@ impl Workspace {
                     .shadow(vec![BoxShadow { color: if reject { ca(craft::N1000, 0.06) } else { accent.opacity(0.10 + 0.10 * lit + 0.06 * breath) }, offset: point(px(0.), px(0.)), blur_radius: px(90.), spread_radius: px(40. + 24. * lit) }]))
                 .child(art))
             .child(div().mt(px(14.)).text_size(px(18.)).line_height(px(26.)).font_weight(FontWeight::SEMIBOLD)
-                .text_color(if reject { Theme::text_caption() } else { Theme::text() }).child(ui_text(title)))
-            .child(div().text_size(px(13.)).line_height(px(20.)).text_color(Theme::text_caption()).child(ui_text(sub)));
+                .when(landed, |d| d.invisible()).text_color(if reject { Theme::text_caption() } else { Theme::text() }).child(ui_text(title)))
+            .child(div().when(landed, |d| d.invisible()).text_size(px(13.)).line_height(px(20.)).text_color(Theme::text_caption()).child(ui_text(sub)));
         // The pane's edge: a glow breathing in from every side, a dashed line settling
         // onto it, a halo under the pointer, and on a drop a
         // ripple from where it landed while the edge flares.

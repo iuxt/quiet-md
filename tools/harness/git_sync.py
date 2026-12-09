@@ -38,9 +38,6 @@ wait 300
 shot library-settings
 click 120 223
 wait 300
-click 560 190
-key cmd-a
-type Git UI Tester
 click 880 190
 key cmd-a
 type ui@example.invalid
@@ -48,6 +45,8 @@ click 880 396
 type ui-secret-token
 click 600 259
 type ssh://git@example.invalid:2222/notes.git
+click 600 328
+type https://lfs.example.invalid/notes.git/info/lfs
 click 600 464
 type /tmp/quiet-ui-test-key
 click 600 533
@@ -55,10 +54,16 @@ type ui-secret-passphrase
 click 600 601
 type /tmp/quiet-ui-test-ca.crt
 shot masked-token
-click 470 644
-wait 1200
+click 1010 661
+wait 200
+click 960 733
+wait 350
 shot configured
-key escape
+click 560 190
+key cmd-a
+mark Git UI
+commit Git UI Tester
+click 142 24
 wait 300
 click 110 98
 wait 1500
@@ -73,7 +78,7 @@ shot committed
 click 970 24
 wait 300
 shot settings-after-commit
-key escape
+click 142 24
 wait 300
 click 110 166
 wait 300
@@ -106,7 +111,15 @@ for folder in ("Images", "Files", "Drawings"):
 assert ".quiet/" in (lib / ".gitignore").read_text().splitlines()
 assert not (lib / ".quiet/format.json").exists()
 config = (repo / "config").read_text()
-assert "ui-secret-token" not in config and "ui-secret-passphrase" not in config
+app_config = (lib / ".quiet/git.json").read_text()
+for secret in ("ui-secret-token", "ui-secret-passphrase"):
+    assert secret not in config and secret not in app_config
+saved = json.loads(app_config)
+assert saved["name"] == "Git UI Tester" and saved["email"] == "ui@example.invalid", saved
+assert saved["remote"] == "ssh://git@example.invalid:2222/notes.git", saved
+assert saved["lfs_url"] == "https://lfs.example.invalid/notes.git/info/lfs", saved
+assert saved["ssh_key"] == "/tmp/quiet-ui-test-key" and saved["lfs_ca_info"] == "/tmp/quiet-ui-test-ca.crt", saved
+assert saved["auto_pull_minutes"] == 1, saved
 assert "ssh://git@example.invalid:2222/notes.git" in config
 assert "/tmp/quiet-ui-test-key" in config and "/tmp/quiet-ui-test-ca.crt" in config
 commit = (repo / "refs/heads/main").read_text().strip()

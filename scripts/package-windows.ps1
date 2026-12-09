@@ -51,7 +51,7 @@ try {
         $signCommand = '$q{0}$q -NoProfile -ExecutionPolicy Bypass -File $q{1}$q -CertificateThumbprint {2} -TimestampUrl $q{3}$q -SignTool $q{4}$q -FilePath $f' -f $ps, $scriptPath, $CertificateThumbprint, $TimestampUrl, $toolPath
         $compilerArgs += @('/DSigned', "/Squietmd=$signCommand")
     }
-    & $Iscc @compilerArgs packaging/windows/quiet-md.iss
+    & $Iscc @compilerArgs scripts/packaging/windows/quiet-md.iss
     if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
     $name = "quiet-md-$version-windows-x64-setup.exe"
     $installer = Join-Path $stage $name

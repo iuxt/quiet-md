@@ -22,15 +22,30 @@ pub(super) fn settings(cx: &App) -> (u32, Option<String>) {
 }
 
 pub(super) fn configure(config: &Config, auth: Auth, cx: &mut App) {
+    cx.default_global::<AutoPull>().auth = auth;
+    update_settings(config, cx);
+}
+
+pub(super) fn update_settings(config: &Config, cx: &mut App) {
     let state = cx.default_global::<AutoPull>();
     state.minutes = if INTERVALS.contains(&config.auto_pull_minutes) { config.auto_pull_minutes } else { 0 };
     state.has_remote = !config.remote.is_empty();
-    state.auth = auth;
+    reschedule(cx);
+    cx.refresh_windows();
+}
+
+pub(super) fn set_auth(auth: Auth, cx: &mut App) {
+    cx.default_global::<AutoPull>().auth = auth;
+    reschedule(cx);
+    cx.refresh_windows();
+}
+
+fn reschedule(cx: &mut App) {
+    let state = cx.global_mut::<AutoPull>();
     state.error = None;
     state.revision += 1;
     state.timer = None;
     schedule(cx);
-    cx.refresh_windows();
 }
 
 fn schedule(cx: &mut App) {

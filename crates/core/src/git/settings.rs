@@ -46,8 +46,22 @@ impl LibraryRepo {
     }
 
     pub fn configure(&self, config: &Config) -> Result<()> {
-        validate_settings(config)?;
         let _lock = Store::lock(&self.root)?;
+        self.write_settings(config)
+    }
+
+    pub fn update_settings(&self, edit: impl FnOnce(&mut Config)) -> Result<Option<Config>> {
+        let _lock = Store::lock(&self.root)?;
+        let previous = self.config()?;
+        let mut config = previous.clone();
+        edit(&mut config);
+        if config == previous { return Ok(None) }
+        self.write_settings(&config)?;
+        Ok(Some(config))
+    }
+
+    fn write_settings(&self, config: &Config) -> Result<()> {
+        validate_settings(config)?;
         let path = safe_path(&self.root, SETTINGS)?;
         ensure!(!path.is_dir(), "无法保存 Quiet.md Git 设置");
         let config = Config { name: config.name.trim().into(), email: config.email.trim().into(), ..config.clone() };

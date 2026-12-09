@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build a local macOS package, replace the installed app and launch it.
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 [ "$(uname -s)" = Darwin ] || { echo "build.sh: 仅支持 macOS。" >&2; exit 1; }
 [ -z "${MACOS_TARGET:-}" ] || { echo "build.sh: 请取消 MACOS_TARGET，安装版使用本机架构。" >&2; exit 1; }
 

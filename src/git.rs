@@ -1,8 +1,9 @@
 //! Library Git settings. All repository and network work runs off the UI thread.
-use crate::{app::{Confirm, Workspace}, editor::core::Core, input::TextField, settings::tr, theme::{self, Theme}, ui};
+use crate::{app::Workspace, editor::core::Core, input::{TextField, TextFieldEvent}, settings::tr, theme::{self, Theme}, ui};
+use async_lock::Mutex;
 use fdl_core::git::{Auth, Config, LibraryRepo, Status, StatusCache};
 use gpui::{prelude::FluentBuilder, *};
-use std::{collections::{BTreeSet, HashMap}, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, sync::Arc, time::Duration};
 
 mod auto_pull;
 pub(crate) use auto_pull::start_auto_pull;
@@ -12,7 +13,8 @@ pub(crate) struct GitPanel {
     ssh_key: Entity<TextField>, ssh_passphrase: Entity<TextField>, lfs_ca_info: Entity<TextField>,
     username: Entity<TextField>, token: Entity<TextField>, pub(super) message: Entity<TextField>,
     auto_pull_minutes: Option<u32>,
-    pub(super) status: Option<Status>, settings_error: Option<String>, settings_notice: Option<String>,
+    pub(super) status: Option<Status>, settings_errors: BTreeMap<&'static str, String>,
+    _settings_subs: Vec<Subscription>,
     status_cache: StatusCache, remote_refresh: Option<(Arc<str>, bool)>,
     pub(super) selected: Option<String>, pub(super) preview: Option<crate::git_panel::GitPreview>, pub(super) loading: bool,
     pub(super) source: bool, pub(super) request: Arc<()>,
@@ -21,7 +23,26 @@ pub(crate) struct GitPanel {
 }
 
 #[derive(Clone)]
-pub(crate) enum Action { Enable, Refresh { report_error: bool }, Configure, Commit, Push, Pull, StageAll, UnstageAll, Stage(String), Unstage(String), Discard(String), Clone(std::path::PathBuf) }
+pub(crate) enum Action { Enable, Refresh { report_error: bool }, Commit, Push, Pull, StageAll, UnstageAll, Stage(String), Unstage(String), Discard(String) }
+
+#[derive(Default)]
+struct SettingsWrite {
+    tail: Option<Arc<Mutex<()>>>,
+    fields: HashMap<&'static str, Arc<Mutex<()>>>,
+}
+impl Global for SettingsWrite {}
+
+pub(crate) fn pending_settings(cx: &App) -> Option<Arc<Mutex<()>>> {
+    let tail = cx.try_global::<SettingsWrite>()?.tail.as_ref()?;
+    tail.try_lock().is_none().then(|| tail.clone())
+}
+
+impl GitPanel {
+    fn auth(&self, cx: &App) -> Auth {
+        Auth { username: self.username.read(cx).text.clone(), token: self.token.read(cx).text.clone(),
+            ssh_passphrase: self.ssh_passphrase.read(cx).text.clone() }
+    }
+}
 
 impl Workspace {
     pub(crate) fn init_git_panel(&mut self, cx: &mut Context<Self>) {
@@ -36,7 +57,7 @@ impl Workspace {
         let mut field = |placeholder: &'static str, value: &str, secret: bool| cx.new(|cx| {
             let mut f = TextField::new(placeholder, cx); f.secret = secret; f.set_text(value, cx); f
         });
-        self.git = Some(GitPanel {
+        let mut panel = GitPanel {
             name: field(tr("作者名称", "Author name"), &config.name, false), email: field(tr("邮箱", "Email"), &config.email, false),
             remote: field("https://github.com/you/notes.git", &config.remote, false),
             lfs: field(tr("留空使用仓库默认地址", "Leave blank for the repository default"), &config.lfs_url, false),
@@ -46,15 +67,80 @@ impl Workspace {
             lfs_ca_info: field(tr("PEM CA 证书路径（可选）", "PEM CA certificate path (optional)"), &config.lfs_ca_info, false),
             message: field(tr("提交说明", "Commit message"), &message, false),
             auto_pull_minutes: None,
-            status: None, settings_error: error, settings_notice: None,
+            status: None, settings_errors: error.into_iter().map(|error| ("repository", error)).collect(), _settings_subs: Vec::new(),
             status_cache: Default::default(), remote_refresh: None,
             selected: None, preview: None, loading: false, source: false, request: Arc::new(()),
             files: crate::git_panel::GitFiles::new(None), file_scroll: ListState::new(0, ListAlignment::Top, px(0.)),
             preview_task: None, preview_lock: Default::default(),
-        });
+        };
+        let config_fields: [(_, _, fn(&mut Config) -> &mut String); 6] = [
+            ("name", &panel.name, |c| &mut c.name), ("email", &panel.email, |c| &mut c.email),
+            ("remote", &panel.remote, |c| &mut c.remote), ("lfs", &panel.lfs, |c| &mut c.lfs_url),
+            ("ssh", &panel.ssh_key, |c| &mut c.ssh_key), ("ca", &panel.lfs_ca_info, |c| &mut c.lfs_ca_info),
+        ];
+        for (key, field, slot) in config_fields {
+            panel._settings_subs.push(cx.subscribe(field, move |w, field, event, cx| {
+                let field = field.read(cx);
+                if matches!(event, TextFieldEvent::Changed) && !field.is_composing() {
+                    let value = field.text.trim().to_string();
+                    w.save_git_setting(key, Duration::from_millis(250), move |config| *slot(config) = value, cx);
+                }
+            }));
+        }
+        for field in [&panel.username, &panel.token, &panel.ssh_passphrase] {
+            panel._settings_subs.push(cx.subscribe(field, |w, field, event, cx| {
+                if matches!(event, TextFieldEvent::Changed) && !field.read(cx).is_composing() && let Some(panel) = &w.git {
+                    auto_pull::set_auth(panel.auth(cx), cx);
+                }
+            }));
+        }
+        self.git = Some(panel);
+    }
+
+    fn save_git_setting(&self, key: &'static str, delay: Duration, edit: impl FnOnce(&mut Config) + Send + 'static, cx: &mut Context<Self>) {
+        if !self.store.with(|s| s.git_enabled()) { return }
+        let root = self.store.library_root();
+        let tail = Arc::new(Mutex::new(()));
+        let guard = tail.try_lock_arc().unwrap();
+        let writes = cx.default_global::<SettingsWrite>();
+        let previous = writes.tail.replace(tail.clone());
+        writes.fields.insert(key, tail.clone());
+        // Queue writes in input order across windows. The library lock also serializes their disk updates with Git operations.
+        cx.spawn(async move |this, cx| {
+            if !delay.is_zero() { cx.background_executor().timer(delay).await; }
+            if let Some(previous) = previous { drop(previous.lock().await); }
+            let current = cx.update(|cx| {
+                let writes = cx.global_mut::<SettingsWrite>();
+                if !writes.fields.get(key).is_some_and(|latest| Arc::ptr_eq(latest, &tail)) { return false }
+                writes.fields.remove(key);
+                true
+            }).unwrap_or(false);
+            if !current { return }
+            let result = cx.background_executor().spawn(async move { LibraryRepo::open(&root)?.update_settings(edit) }).await;
+            let _ = cx.update(|cx| {
+                if let Ok(Some(config)) = &result { auto_pull::update_settings(config, cx); }
+                let _ = this.update(cx, |w, cx| {
+                    if let Some(panel) = &mut w.git {
+                        match result {
+                            Ok(_) => { panel.settings_errors.remove(key); }
+                            Err(error) => { panel.settings_errors.insert(key, crate::settings::diagnostic(&format!("{error:#}"))); }
+                        }
+                        cx.notify();
+                    }
+                });
+            });
+            drop(guard);
+        }).detach();
     }
 
     pub(crate) fn git_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pending) = pending_settings(cx) {
+            cx.spawn_in(window, async move |this, cx| {
+                drop(pending.lock().await);
+                let _ = this.update_in(cx, |w, window, cx| w.git_action(action, window, cx));
+            }).detach();
+            return;
+        }
         if self.store.file_task_busy() || self.tree_writes_pending() { return }
         self.close_history(cx);
         if !self.flush(cx) { return }
@@ -69,15 +155,16 @@ impl Workspace {
         let baselines = open_ids.into_iter().filter_map(|id| self.store.edit_baseline(&id).map(|body| (id, body))).collect::<HashMap<_, _>>();
         self.init_git_panel(cx);
         let saved_minutes = auto_pull::settings(cx).0;
-        let panel = self.git.as_mut().unwrap(); panel.settings_error = None; panel.settings_notice = None;
-        let settings_feedback = matches!(action, Action::Enable | Action::Configure | Action::Clone(_));
+        let panel = self.git.as_mut().unwrap();
+        let enabling = matches!(action, Action::Enable);
+        if enabling { panel.settings_errors.remove("repository"); }
         let refresh = if let Action::Refresh { report_error } = action { Some(report_error) } else { None };
         panel.clear_preview();
         let config = Config { name: panel.name.read(cx).text.clone(), email: panel.email.read(cx).text.clone(), remote: panel.remote.read(cx).text.trim().to_string(),
             branch: String::new(), lfs_url: panel.lfs.read(cx).text.trim().to_string(),
             ssh_key: panel.ssh_key.read(cx).text.trim().to_string(), lfs_ca_info: panel.lfs_ca_info.read(cx).text.trim().to_string(),
             auto_pull_minutes: panel.auto_pull_minutes.unwrap_or(saved_minutes) };
-        let auth = Auth { username: panel.username.read(cx).text.clone(), token: panel.token.read(cx).text.clone(), ssh_passphrase: panel.ssh_passphrase.read(cx).text.clone() };
+        let auth = panel.auth(cx);
         let mut saved = None;
         let message = panel.message.read(cx).text.clone();
         let Some(guard) = self.store.begin_file_task() else { return };
@@ -90,18 +177,13 @@ impl Workspace {
             let mut adopt_tree = false;
             let mut sync_error = None;
             let result = (|| -> anyhow::Result<_> {
-                if let Action::Clone(path) = &action {
-                    LibraryRepo::clone_configured(&config, path, &auth)?;
-                    return Ok((None, String::new(), Some(path.clone())));
-                }
-                if matches!(action, Action::Enable) { writer.enable_git()?; }
+                if enabling { writer.enable_git()?; }
                 let repo = LibraryRepo::open(writer.library_root())?;
                 let notice = match action {
-                    Action::Enable | Action::Configure => {
+                    Action::Enable => {
                         repo.configure(&config)?;
                         saved = Some((config, auth));
-                        if matches!(action, Action::Enable) { tr("已启用 Git", "Git enabled").to_string() }
-                        else { tr("Git 配置已保存", "Git configuration saved").to_string() }
+                        tr("已启用 Git", "Git enabled").to_string()
                     },
                     Action::Commit => {
                         // Commit under the same library lock as autosaves and tree operations.
@@ -129,11 +211,10 @@ impl Workspace {
                         restored.insert(path);
                         tr("已丢弃未暂存的修改", "Unstaged changes discarded").to_string()
                     },
-                    _ => String::new(),
                 };
                 let status = if let Some(cache) = &mut status_cache { Some(repo.status_cached(cache)?) }
                     else if sync_error.is_some() { repo.status().ok() } else { Some(repo.status()?) };
-                Ok((status, notice, None))
+                Ok((status, notice))
             })().map_err(|e| format!("{e:#}"));
             (writer, result, restored, adopt_tree, refresh_all, saved, sync_error, status_cache)
         });
@@ -149,21 +230,14 @@ impl Workspace {
                 if let Some(cache) = status_cache && let Some(panel) = &mut w.git { panel.status_cache = cache; }
                 let status_loaded = result.is_ok();
                 match result {
-                    Ok((status, notice, clone)) => {
-                        if let Some(path) = clone { w.confirm = Some(Confirm::SwitchLibrary(path)); }
+                    Ok((status, notice)) => {
                         if let Some(panel) = w.git.as_mut() { panel.set_status(status); }
-                        if !notice.is_empty() {
-                            if settings_feedback {
-                                if let Some(panel) = w.git.as_mut() { panel.settings_notice = Some(notice); }
-                            } else {
-                                w.show_toast(&notice, cx);
-                            }
-                        }
+                        if !notice.is_empty() { w.show_toast(&notice, cx); }
                     },
                     Err(error) => {
                         let error = crate::settings::diagnostic(&error);
-                        if settings_feedback {
-                            if let Some(panel) = w.git.as_mut() { panel.settings_error = Some(error); }
+                        if enabling {
+                            if let Some(panel) = w.git.as_mut() { panel.settings_errors.insert("repository", error); }
                         } else {
                             w.show_toast_kind(ui::ToastKind::Error, &error, cx);
                         }
@@ -247,18 +321,6 @@ impl Workspace {
         cx.notify();
     }
 
-    fn pick_git_clone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = crate::devtools::take_pick();
-        let prompt = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false,
-            prompt: Some(tr("选择空文件夹", "Choose an empty folder").into()), extensions: None }));
-        cx.spawn_in(window, async move |this, cx| {
-            let paths = match prompt { Some(p) => p.await.ok().and_then(Result::ok).flatten(), None => picked };
-            if let Some(path) = paths.and_then(|p| p.into_iter().next()) {
-                let _ = this.update_in(cx, |w, window, cx| w.git_action(Action::Clone(path), window, cx));
-            }
-        }).detach();
-    }
-
     pub(crate) fn render_git_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let enabled = self.store.with(|s| s.git_enabled());
         let mut section = div().w_full().px(px(16.)).py(px(14.)).flex().flex_col().gap(px(12.))
@@ -284,18 +346,16 @@ impl Workspace {
                 .child(field(tr("SSH 私钥路径（可选）", "SSH private key path (optional)"), panel.ssh_key.clone()))
                 .child(field(tr("私钥密码（仅本次会话）", "Key passphrase (this session only)"), panel.ssh_passphrase.clone()))
                 .child(field(tr("LFS CA 证书（可选）", "LFS CA certificate (optional)"), panel.lfs_ca_info.clone()))
-                .child(div().flex().flex_wrap().gap(px(8.))
-                    .when(!enabled, |d| d.child(ui::primary_button("git-enable", tr("启用 Git", "Enable Git")).on_click(cx.listener(|w, _, window, cx| w.git_action(Action::Enable, window, cx)))))
-                    .when(enabled, |d| d.child(ui::secondary_button("git-configure", tr("保存配置", "Save configuration")).on_click(cx.listener(|w, _, window, cx| w.git_action(Action::Configure, window, cx)))))
-                    .child(ui::secondary_button("git-clone", tr("克隆到空文件夹…", "Clone to an empty folder…")).on_click(cx.listener(|w, _, window, cx| w.pick_git_clone(window, cx)))));
-            if let Some(error) = &panel.settings_error { section = section.child(div().text_size(px(12.)).text_color(Theme::danger()).child(error.clone())); }
-            if let Some(notice) = &panel.settings_notice { section = section.child(div().text_size(px(12.)).text_color(Theme::text_caption()).child(notice.clone())); }
-            let control = self.select("git-auto-pull", labels, selected, |w, i, cx| {
-                if let Some(panel) = &mut w.git { panel.auto_pull_minutes = Some(auto_pull::INTERVALS[i]); }
-                cx.notify();
+                .when(!enabled, |d| d.child(div().flex().child(ui::primary_button("git-enable", tr("启用 Git", "Enable Git"))
+                    .on_click(cx.listener(|w, _, window, cx| w.git_action(Action::Enable, window, cx))))))
+                .children(panel.settings_errors.values().map(|error| div().text_size(px(12.)).text_color(Theme::danger()).child(error.clone())));
+            let control = self.select("git-auto-pull", labels, selected, move |w, i, cx| {
+                let minutes = auto_pull::INTERVALS[i];
+                if enabled { w.save_git_setting("auto-pull", Duration::ZERO, move |config| config.auto_pull_minutes = minutes, cx); }
+                else if let Some(panel) = &mut w.git { panel.auto_pull_minutes = Some(minutes); }
             }, cx);
             let auto_pull = crate::settings::row(tr("自动拉取", "Automatic pull"),
-                Some(tr("随 Git 配置保存。应用运行时按间隔拉取远端变更。", "Saved with Git configuration. Pulls remote changes periodically while the app is running.").into()), control);
+                Some(tr("应用运行时按间隔拉取远端变更。", "Pulls remote changes periodically while the app is running.").into()), control);
             let error = auto_error.map(|error| div().px(px(16.)).pb(px(10.)).text_size(px(12.)).text_color(Theme::danger())
                 .child(crate::localized_format!("自动拉取失败：{}", "Automatic pull failed: {}", crate::settings::diagnostic(&error))));
             return crate::settings::group(None, vec![section.into_any_element(), div().child(auto_pull).children(error).into_any_element()]).into_any_element();
