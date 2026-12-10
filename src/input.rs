@@ -87,7 +87,8 @@ pub struct TextField {
     pub size: f32,
     pub line_height: f32,
     pub placeholder_color: Hsla,
-    pub color: Hsla,
+    /// Override the current theme's text color.
+    pub color: Option<Hsla>,
     pub align: Align,
     /// Wrap long text onto more lines instead of scrolling it.
     pub wrap: bool,
@@ -135,7 +136,7 @@ impl TextField {
             font: None, size: 13.,
             line_height: 20.,
             placeholder_color: Theme::text_placeholder(),
-            color: Theme::text(),
+            color: None,
             align: Align::Left,
             wrap: false,
             multiline: false,
@@ -539,6 +540,7 @@ impl EntityInputHandler for TextField {
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
+        let color = self.color.unwrap_or_else(Theme::text);
         let mut spec = TextSpec::body();
         spec.doc_font = false;
         if let Some(family) = self.font {
@@ -547,7 +549,7 @@ impl Render for TextField {
         }
         spec.size = self.size;
         spec.line_height = self.line_height;
-        spec.color = self.color;
+        spec.color = color;
         spec.wrap = self.wrap;
         spec.mono = self.mono;
         let el = RichTextElement {
@@ -615,7 +617,7 @@ impl Render for TextField {
             .on_mouse_move(cx.listener(Self::on_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_up))
-            .text_color(self.color)
+            .text_color(color)
             .child(el)
             .child(
                 canvas(

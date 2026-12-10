@@ -1107,7 +1107,7 @@ impl DrawingEditor {
             |t| (t.font_family, t.font_size, t.line_height, t.base.stroke_color.as_str(), t.text_align));
         self.field.update(cx, |f, cx| {
             f.font = Some(family); f.size = (size*self.zoom) as f32; f.line_height = f.size*line_height as f32;
-            f.color = drawable_ink(Ink::from_hex(color), 1., self.dark_canvas);
+            f.color = Some(drawable_ink(Ink::from_hex(color), 1., self.dark_canvas));
             f.align = match align { DrawingAlign::Left => crate::model::Align::Left, DrawingAlign::Center => crate::model::Align::Center, DrawingAlign::Right => crate::model::Align::Right };
             f.multiline = true; f.wrap = true; f.set_placeholder("", cx); f.set_text(&text, cx); f.select_all_text(cx);
         });
@@ -1118,7 +1118,7 @@ impl DrawingEditor {
         let Some((at, index)) = self.text_at.take() else { return };
         let container = self.text_container.take();
         let width = self.text_width.take();
-        self.field.update(cx, |f, _| { f.font = None; f.size = 13.; f.line_height = 20.; f.align = crate::model::Align::Left; f.color = Theme::text(); });
+        self.field.update(cx, |f, _| { f.font = None; f.size = 13.; f.line_height = 20.; f.align = crate::model::Align::Left; f.color = None; });
         let value = self.field.read(cx).text.clone();
         if value.trim().is_empty() {
             if let Some(i) = index {

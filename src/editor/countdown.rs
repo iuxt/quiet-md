@@ -501,7 +501,7 @@ impl Editor {
         let color = if by_date { theme::c(craft::N500) } else { Theme::text() };
         for f in self.cd.fields.clone() {
             f.update(cx, |f, cx| {
-                f.color = color;
+                f.color = Some(color);
                 cx.notify();
             });
         }
