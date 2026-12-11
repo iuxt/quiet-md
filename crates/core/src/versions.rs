@@ -144,7 +144,7 @@ pub(super) fn prune(root: &Path, id: &str, newest: &str, limit: u32) {
     // Two writes can have the same timestamp. Retain the one just written.
     if let Some(i) = versions.iter().position(|v| v.name == newest) { versions[..=i].rotate_right(1); }
     trim(root, id, &mut versions, limit);
-    trim_library(root);
+    trim_library(root, &history_root(root).join(id).join(newest));
 }
 
 fn trim(root: &Path, id: &str, versions: &mut Vec<Version>, limit: u32) {
@@ -161,7 +161,7 @@ fn trim(root: &Path, id: &str, versions: &mut Vec<Version>, limit: u32) {
 /// Global ceiling: drop the oldest snapshots across all documents until the
 /// library fits again. Per-document limits are applied first, so a single
 /// long note cannot starve the rest.
-fn trim_library(root: &Path) {
+fn trim_library(root: &Path, newest: &Path) {
     let mut all: Vec<(u64, u64, PathBuf)> = vec![];
     let Ok(dirs) = std::fs::read_dir(history_root(root)) else { return };
     for d in dirs.flatten() {
@@ -177,7 +177,7 @@ fn trim_library(root: &Path) {
     let total: u64 = all.iter().map(|(_, n, _)| *n).sum();
     let mut over = total.saturating_sub(LIBRARY_BUDGET);
     if over == 0 { return }
-    all.sort_by_key(|(ms, _, _)| *ms);
+    all.sort_by_key(|(ms, _, path)| (path == newest, *ms));
     for (_, size, path) in all {
         if over == 0 { break }
         let label = PathBuf::from(format!("{}.name", path.display()));

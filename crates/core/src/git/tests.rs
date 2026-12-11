@@ -476,6 +476,21 @@ fn commits_reject_cross_document_assets_in_inline_files_and_links() {
 }
 
 #[test]
+fn document_history_skips_permanent_deletion_but_keeps_older_revisions() {
+    let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
+    let repo = lib.git(); configure(&repo, &Library::new().0);
+    let id = store.create_from(&doc("Note")).unwrap();
+    let created = repo.commit("created").unwrap().unwrap();
+    store.delete(&id).unwrap();
+    let trashed = repo.commit("trashed").unwrap().unwrap();
+    store.permanently_delete(&id).unwrap();
+    let purged = repo.commit("purged").unwrap().unwrap();
+    assert!(repo.revision(&purged, &id).is_err());
+    assert_eq!(repo.history(Some(&id), 80).unwrap().into_iter().map(|c| c.id).collect::<Vec<_>>(), [trashed, created]);
+    assert_eq!(repo.history(None, 80).unwrap()[0].id, purged);
+}
+
+#[test]
 fn commits_use_lfs_pointers_and_history_tracks_ids_across_moves() {
     let lib = Library::new(); let mut store = lib.store(); store.enable_git().unwrap();
     let id = store.create_from(&doc("First")).unwrap();

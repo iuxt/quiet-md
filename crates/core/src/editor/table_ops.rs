@@ -188,6 +188,11 @@ impl Core {
         if h == 0 || w == 0 {
             return false;
         }
+        let Some(target) = self.table(table) else { return false };
+        if !Table::fits(target.rows.len().max(r0 + h), target.ncols().max(c0 + w)) {
+            self.notice = Some(Table::SIZE_ERROR);
+            return true;
+        }
         let src = src.clone();
         self.edit_table(table, |t| {
             while t.rows.len() < r0 + h {
@@ -216,6 +221,11 @@ impl Core {
 
     /// A new row (or column) before boundary `at`; the caret goes into it.
     pub fn table_insert(&mut self, table: BlockId, cols: bool, at: usize) {
+        let Some(t) = self.table(table) else { return };
+        if !Table::fits(t.rows.len() + usize::from(!cols), t.ncols() + usize::from(cols)) {
+            self.notice = Some(Table::SIZE_ERROR);
+            return;
+        }
         if !self.edit_table(table, |t| if cols { t.insert_col(at) } else { t.insert_row(at) }) {
             return;
         }
@@ -523,5 +533,21 @@ mod tests {
         let t = c.table(id).unwrap();
         assert_eq!((t.rows[0][0].rowspan, t.rows[1][0].is_covered()), (2, true));
         assert_eq!((text(&c, id, 0, 0), text(&c, id, 0, 1), text(&c, id, 2, 0)), ("20|30".into(), "21".into(), "00".into()));
+    }
+
+    #[test]
+    fn inserting_or_pasting_past_the_column_limit_leaves_the_table_intact() {
+        let columns = Table::MAX_COLUMNS;
+        let text = format!("|{}|\n|{}|\n", vec!["header"; columns].join("|"), vec!["---"; columns].join("|"));
+        let mut core = Core::new(crate::markdown::parse_file(&text, "", None));
+        let id = core.doc.blocks[0].id;
+        core.table_insert(id, true, columns);
+        assert_eq!(core.notice.take(), Some(Table::SIZE_ERROR));
+        core.caret_in_cell(id, 0, columns - 1);
+        let pasted = crate::markdown::parse_file("|a|b|\n|---|---|", "", None);
+        core.paste_blocks(pasted.blocks);
+        assert_eq!(core.notice.take(), Some(Table::SIZE_ERROR));
+        assert_eq!(core.table(id).unwrap().ncols(), columns);
+        assert!(!core.undo());
     }
 }

@@ -121,7 +121,8 @@ impl LibraryRepo {
                 let rules = std::str::from_utf8(attr.content())?;
                 ensure!(asset_attributes().all(|rule| rules.lines().any(|line| line == rule)), "请同时暂存 Git LFS 规则");
             }
-            for pointer in self.pointers(None, &tree)? { lfs::Lfs::new(self.repo.path()).read(&pointer)?; }
+            let lfs = lfs::Lfs::new(self.repo.path());
+            for pointer in self.pointers(None, &tree)? { lfs.copy_to(&pointer, &mut std::io::sink())?; }
         }
         for (path, expected, original) in restore {
             let target = safe_path(&self.root, path)?;
@@ -152,11 +153,13 @@ impl LibraryRepo {
         if let Ok(entry) = index.get_path(Path::new(path)) {
             ensure!(entry.filemode() == 0o100644, "Git 文档库不允许符号链接或可执行文件");
             let blob = self.repo.find_blob(entry.id())?;
-            let bytes = if is_asset_path(path) {
-                lfs::Lfs::new(self.repo.path()).read(&Pointer::parse(blob.content())?.context("图片缺少 LFS 指针")?)?
-            } else { blob.content().to_vec() };
+            if is_asset_path(path) {
+                let pointer = Pointer::parse(blob.content())?.context("图片缺少 LFS 指针")?;
+                return lfs::Lfs::new(self.repo.path()).materialize(&pointer, &target);
+            }
+            let bytes = blob.content();
             if path == MANIFEST {
-                let restored = manifest(&bytes)?;
+                let restored = manifest(bytes)?;
                 let current = manifest(&std::fs::read(&target)?)?;
                 for file in current.keys().filter(|p| !restored.contains_key(*p)) {
                     ensure!(!safe_path(&self.root, file)?.exists(), "请先丢弃新增文章，再恢复清单：{file}");
@@ -166,7 +169,7 @@ impl LibraryRepo {
                 }
             }
             std::fs::create_dir_all(target.parent().unwrap())?;
-            crate::store::write_atomic(&target, &bytes)?;
+            crate::store::write_atomic(&target, bytes)?;
         } else if is_asset_path(path) {
             let tree = self.repo.find_tree(working.id)?;
             for (note, oid) in tree_files(&self.repo, &tree)?.into_iter().filter(|(note, _)| is_xml_note(note)) {

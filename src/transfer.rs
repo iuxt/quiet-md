@@ -79,6 +79,7 @@ pub(crate) fn import_markdown(store: &mut crate::store::Store, path: &Path, root
     anyhow::ensure!(!crate::markdown::is_excalidraw_path(path) && !crate::markdown::is_obsidian_drawing(text), "请在文档中嵌入 Excalidraw 画板");
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().trim().to_string();
     let mut doc = crate::markdown::parse_file(text, &stem, path.parent());
+    crate::model::Table::check_blocks(&doc.blocks)?;
     let id = uuid::Uuid::new_v4().to_string();
     let mut drawings = std::collections::HashMap::new();
     let mut import = |path: &Path| drawings.entry(path.to_path_buf()).or_insert_with(|| {

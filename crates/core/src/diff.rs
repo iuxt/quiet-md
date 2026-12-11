@@ -23,12 +23,22 @@ pub fn readable(text: &str) -> String {
 
 fn split(text: &str) -> Vec<String> {
     let body = readable(text);
-    let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
+    let mut lines: Vec<String> = body.lines().take(MAX_LINES + 1).map(str::to_string).collect();
     if lines.len() > MAX_LINES {
         lines.truncate(MAX_LINES);
         lines.push(format!("… 仅显示前 {MAX_LINES} 行 / only the first {MAX_LINES} lines"));
     }
     lines
+}
+
+pub(crate) fn line_counts(old: &str, new: &str) -> (usize, usize) {
+    let a = split(old);
+    let b = split(new);
+    let prefix = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a[prefix..], &b[prefix..]);
+    let suffix = a.iter().rev().zip(b.iter().rev()).take_while(|(a, b)| a == b).count();
+    sequence(&a[..a.len() - suffix], &b[..b.len() - suffix]).into_iter()
+        .fold((0, 0), |(added, removed), (kind, _)| (added + usize::from(kind == Kind::Added), removed + usize::from(kind == Kind::Removed)))
 }
 
 pub fn diff(old: &str, new: &str) -> Vec<Line> {

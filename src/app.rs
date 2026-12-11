@@ -1857,9 +1857,10 @@ impl Workspace {
 pub(crate) fn check_document_safety(phase: &str, cx: &mut App) {
     use crate::editor::core::{EditKind, Pos, Selection};
     use crate::model::{Block, Document, RichText};
-    if phase == "preview" {
+    if matches!(phase, "preview" | "restore-pending") {
         let mut store = cx.global::<SharedStore>().clone();
-        let doc = Document { title: RichText::plain("Preview safety"), blocks: vec![Block::text("Original")], ..Default::default() };
+        let title = if phase == "preview" { "Preview safety" } else { "Restore safety" };
+        let doc = Document { title: RichText::plain(title), blocks: vec![Block::text("Original")], ..Default::default() };
         let id = store.create_from(&doc).unwrap();
         assert!(store.save_version_now(&id).unwrap());
         fn make_window(cx: &mut App, id: String) -> WindowHandle<Workspace> { cx.open_window(WindowOptions {
@@ -1888,6 +1889,20 @@ pub(crate) fn check_document_safety(phase: &str, cx: &mut App) {
             assert_eq!(w.preview.as_ref().unwrap().core.doc.blocks[0].text.text, "Original from B");
             assert!(w.unsaved);
         }).unwrap();
+        if phase == "restore-pending" {
+            assert_eq!(store.load(&id).unwrap().plain_text(), "Original");
+            a.update(cx, |w, window, cx| w.restore_selected(window, cx)).unwrap();
+            b.update(cx, |w, window, cx| {
+                assert_eq!(w.editor.as_ref().unwrap().read(cx).core.doc.plain_text(), "Original");
+                window.remove_window();
+            }).unwrap();
+            assert!(store.history_versions(&id).iter().any(|v| {
+                store.version_document(&id, &v.name).is_ok_and(|doc| doc.plain_text() == "Original from B")
+            }));
+            a.update(cx, |_, window, _| window.remove_window()).unwrap();
+            eprintln!("document-safety: {phase} checked");
+            return;
+        }
         // A third view must open the live Core hidden behind A's preview.
         b.update(cx, |w, window, cx| { assert!(w.flush(cx)); window.remove_window(); }).unwrap();
         let c = make_window(cx, id.clone());

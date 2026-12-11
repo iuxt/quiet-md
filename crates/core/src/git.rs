@@ -181,11 +181,14 @@ impl LibraryRepo {
             let content = if is_asset_path(&path) {
                 let (pointer, placeholder) = if let Some(status_cache) = &mut status_cache { status_cache.pointer(&path, &file)? }
                 else {
-                    let bytes = crate::store::read_bounded(&file, crate::store::EXPORT_FILE_LIMIT)?;
-                    match Pointer::parse(&bytes)? {
-                        Some(pointer) => (pointer, true),
-                        None => (if cache { lfs.store(&bytes)? } else { Pointer::of(&bytes) }, false),
+                    use std::io::Seek;
+                    let mut file = std::fs::File::open(&file)?;
+                    let (pointer, placeholder) = Pointer::inspect(&mut file)?;
+                    if cache && !placeholder {
+                        file.rewind()?;
+                        lfs.store_from(&pointer, file)?;
                     }
+                    (pointer, placeholder)
                 };
                 if placeholder {
                     lfs.copy_to(&pointer, &mut std::io::sink()).context("工作区存在未下载的 LFS 指针，未提交")?;
@@ -335,7 +338,7 @@ impl LibraryRepo {
             let tree = commit.tree()?;
             let Ok(entries) = self.tree_manifest(&tree) else { continue };
             if let Some(doc) = document {
-                let current = self.document_key(&tree, &entries, doc, &mut asset_paths)?;
+                let Some(current) = self.document_key(&tree, &entries, doc, &mut asset_paths)? else { continue };
                 let previous = if let Ok(parent) = commit.parent(0) {
                     let tree = parent.tree()?;
                     match self.tree_manifest(&tree) {
@@ -343,7 +346,7 @@ impl LibraryRepo {
                         Err(_) => None,
                     }
                 } else { None };
-                if current == previous { continue }
+                if previous.as_ref() == Some(&current) { continue }
             }
             out.push(Commit { id: commit.id().to_string(), message: commit.summary().ok().flatten().unwrap_or("").to_string(), author: commit.author().name().unwrap_or("").to_string(), time: commit.time().seconds() });
             if out.len() >= limit.min(200) { break }
@@ -603,13 +606,11 @@ impl LibraryRepo {
     /// A cache path prevents old assets from replacing current files.
     pub(super) fn revision_asset(&self, commit: &str, source: &str) -> Result<Option<String>> {
         let Some((path, pointer)) = self.revision_asset_pointer(commit, source)? else { return Ok(None) };
-        let bytes = lfs::Lfs::new(self.repo.path()).read(&pointer)?;
         let dir = path.split_once('/').context("历史资源目录缺失")?.0;
         let name = path.rsplit('/').next().context("历史资源缺少文件名")?;
         let destination = format!(".quiet/git-preview/{dir}/{}/{name}", pointer.oid);
         let target = safe_path(&self.root, &destination)?;
-        std::fs::create_dir_all(target.parent().unwrap())?;
-        if !std::fs::read(&target).is_ok_and(|existing| existing == bytes) { crate::store::write_atomic(&target, &bytes)?; }
+        lfs::Lfs::new(self.repo.path()).materialize(&pointer, &target)?;
         Ok(Some(destination))
     }
 

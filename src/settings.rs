@@ -1506,6 +1506,7 @@ fn diagnostic_for(message: &str, english: bool) -> String {
         ("文章引用的库内资源缺失，请同时暂存相关资源：{} → {}", "A library asset is missing. Stage it with the note: {} → {}"),
         ("文章引用的库内资源不属于该文档：{} → {}", "The library asset belongs to a different note: {} → {}"),
         ("DocxXML 表格超过大小限制", "The DocxXML table exceeds the size limit."),
+        ("正文超过版本历史大小限制，无法备份当前版本", "The current document is too large to back up in version history."),
         ("DocxXML 表格跨度无效", "The DocxXML table has an invalid cell span."),
         ("无法载入文档库清单 {}", "Could not load the library manifest {}"),
         ("父文档不存在", "The parent document does not exist."),

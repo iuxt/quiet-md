@@ -574,6 +574,9 @@ impl Editor {
     }
 
     fn changed_with_scroll(&mut self, intent: ScrollIntent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(msg) = self.core.notice.take() {
+            self.toast(&crate::settings::diagnostic(msg), cx);
+        }
         let reveal = intent == ScrollIntent::RevealCaret;
         if reveal { self.core.reveal_caret(); }
         if self.core.dirty {
@@ -2006,9 +2009,6 @@ impl Editor {
             }
         } else if let Some(s) = text.filter(|s| !s.is_empty()) && let Err(e) = self.core.paste_markdown_with(&s, prepare) {
             return self.paste_asset_error(&e, cx);
-        }
-        if let Some(msg) = self.core.notice.take() {
-            self.toast(msg, cx);
         }
         self.slash = None;
         self.changed(window, cx);

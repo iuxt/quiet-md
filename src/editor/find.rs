@@ -1,7 +1,7 @@
 //! 查找和替换 (⌘F / ⌘⇧H): the floating box at the top right of the page,
 //! match search over every visible text line and the replace commands.
 
-use super::core::{EditKind, Pos, Selection, TITLE};
+use super::core::{Pos, Selection};
 use super::view::Editor;
 use crate::input::TextField;
 use crate::model::*;
@@ -147,18 +147,6 @@ impl Editor {
         window.refresh();
     }
 
-    fn replace_range(&mut self, id: BlockId, r: Range<usize>, with: &str) {
-        let Some(t) = self.core.text_mut(id) else { return };
-        let mut marks = t.slice(r.clone()).runs.first().map(|run| run.marks.clone()).unwrap_or_default();
-        marks.inline = None;
-        if id == TITLE {
-            marks = Marks::default();
-        }
-        let mut ins = RichText::default();
-        ins.push(with, marks);
-        t.replace(r, &ins);
-    }
-
     fn after_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.core.fix_selection();
         if self.core.dirty {
@@ -173,8 +161,7 @@ impl Editor {
     fn replace_one(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((id, r)) = self.find.as_ref().and_then(|f| f.matches.get(f.current?).cloned()) else { return };
         let with = self.replace_field.read(cx).text.clone();
-        self.core.checkpoint(EditKind::Other);
-        self.replace_range(id, r.clone(), &with);
+        self.core.replace_text_matches(&[(id, r.clone())], &with);
         // Keep "current" on the hit that followed the replaced one.
         if let Some(f) = &mut self.find {
             let next = f.current.map_or(0, |i| i + 1);
@@ -194,12 +181,7 @@ impl Editor {
         if f.matches.is_empty() {
             return;
         }
-        let matches = f.matches.clone();
-        let with = self.replace_field.read(cx).text.clone();
-        self.core.checkpoint(EditKind::Other);
-        for (id, r) in matches.into_iter().rev() {
-            self.replace_range(id, r, &with);
-        }
+        self.core.replace_text_matches(&f.matches, &self.replace_field.read(cx).text);
         self.after_replace(window, cx);
     }
 

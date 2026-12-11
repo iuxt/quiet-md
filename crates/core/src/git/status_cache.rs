@@ -13,15 +13,14 @@ impl StatusCache {
     }
 
     pub(super) fn pointer(&mut self, path: &str, file: &Path) -> Result<(Pointer, bool)> {
-        let file = std::fs::File::open(file)?;
+        let mut file = std::fs::File::open(file)?;
         let stamp = AssetStamp::read(&file);
         if let Some((cached, pointer)) = self.assets.get(path) && stamp.as_ref() == Some(cached) {
             return Ok((pointer.clone(), false));
         }
         self.assets.remove(path);
-        let bytes = crate::store::read_open_bounded(&file, crate::store::EXPORT_FILE_LIMIT)?;
-        if let Some(pointer) = Pointer::parse(&bytes)? { return Ok((pointer, true)) }
-        let pointer = Pointer::of(&bytes);
+        let (pointer, placeholder) = Pointer::inspect(&mut file)?;
+        if placeholder { return Ok((pointer, true)) }
         if let Some(stamp) = stamp && AssetStamp::read(&file).as_ref() == Some(&stamp) {
             self.assets.insert(path.to_string(), (stamp, pointer.clone()));
         }

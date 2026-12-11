@@ -380,13 +380,8 @@ fn split_inline_and_blocks(children: &[Node]) -> Result<(Vec<Node>, Vec<Block>)>
     Ok((inline, blocks))
 }
 
-const MAX_TABLE_ROWS: usize = 16_384;
-const MAX_TABLE_COLUMNS: usize = 512;
-const MAX_TABLE_SLOTS: usize = 262_144;
-
 fn check_table_size(rows: usize, cols: usize) -> Result<()> {
-    anyhow::ensure!(rows <= MAX_TABLE_ROWS && cols <= MAX_TABLE_COLUMNS
-        && rows.max(1) * cols.max(1) <= MAX_TABLE_SLOTS, "DocxXML 表格超过大小限制");
+    anyhow::ensure!(Table::fits(rows, cols), Table::SIZE_ERROR);
     Ok(())
 }
 
@@ -1368,11 +1363,11 @@ mod tests {
 
     #[test]
     fn table_size_checks_the_full_grid_and_reports_invalid_spans() {
-        let rows = MAX_TABLE_SLOTS / MAX_TABLE_COLUMNS;
-        assert!(check_table_size(rows, MAX_TABLE_COLUMNS).is_ok());
-        assert!(check_table_size(rows + 1, MAX_TABLE_COLUMNS).is_err());
-        assert!(check_table_size(1, MAX_TABLE_COLUMNS + 1).is_err());
-        assert!(check_table_size(MAX_TABLE_ROWS + 1, 1).is_err());
+        let rows = 262_144 / Table::MAX_COLUMNS;
+        assert!(check_table_size(rows, Table::MAX_COLUMNS).is_ok());
+        assert!(check_table_size(rows + 1, Table::MAX_COLUMNS).is_err());
+        assert!(check_table_size(1, Table::MAX_COLUMNS + 1).is_err());
+        assert!(check_table_size(Table::MAX_ROWS + 1, 1).is_err());
         assert!(parse("<blockquote><table><tr><td colspan=\"two\"/></tr></table></blockquote>").is_err());
     }
 

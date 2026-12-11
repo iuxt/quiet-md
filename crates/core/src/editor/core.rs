@@ -495,6 +495,18 @@ impl Core {
         block_at_mut(&mut self.doc.blocks, &p).filter(|b| b.kind.has_text()).map(|b| &mut b.text)
     }
 
+    /// Matches are in document order and their byte ranges do not overlap.
+    pub fn replace_text_matches(&mut self, matches: &[(BlockId, std::ops::Range<usize>)], with: &str) {
+        if matches.is_empty() { return }
+        self.checkpoint(EditKind::Other);
+        for group in matches.chunk_by(|a, b| a.0 == b.0) {
+            let id = group[0].0;
+            if let Some(text) = self.text_mut(id) {
+                text.replace_matches(group.iter().map(|(_, range)| range.clone()), with, id != TITLE);
+            }
+        }
+    }
+
     pub fn block(&self, id: BlockId) -> Option<&Block> {
         let p = self.path(id)?;
         block_at(&self.doc.blocks, &p)
@@ -2461,6 +2473,10 @@ impl Core {
         let (tr, tc) = match target {
             Some(x) => x,
             None if forward => {
+                if !Table::fits(t.rows.len() + 1, t.ncols()) {
+                    self.notice = Some(Table::SIZE_ERROR);
+                    return true;
+                }
                 self.checkpoint(EditKind::Other);
                 let Some(Block { kind: BlockKind::Table(t), .. }) = block_at_mut(&mut self.doc.blocks, &tpath) else { return false };
                 let n = t.rows.len();
@@ -3084,6 +3100,10 @@ impl Core {
         if blocks.is_empty() {
             return;
         }
+        if Table::check_blocks(&blocks).is_err() {
+            self.notice = Some(Table::SIZE_ERROR);
+            return;
+        }
         // One table pasted into a table fills its cells.
         if self.paste_table_matrix(&blocks) {
             return;
@@ -3464,6 +3484,23 @@ mod tests {
 
     fn id(c: &Core, n: usize) -> BlockId {
         c.units()[n].id
+    }
+
+    #[test]
+    fn replacing_multiple_hits_preserves_runs_and_is_one_undo_step() {
+        let mut c = doc("<title>ab</title><p><b>a</b>b<i>界</i> ab</p><p>ab</p>");
+        let original = xml(&c);
+        let (first, second) = (c.doc.blocks[0].id, c.doc.blocks[1].id);
+        c.replace_text_matches(&[(TITLE, 0..2), (first, 0..2), (first, 6..8), (second, 0..2)], "字");
+        let text = &c.doc.blocks[0].text;
+        assert_eq!(text.text, "字界 字");
+        assert!(text.runs[0].marks.bold);
+        assert!(text.runs[1].marks.italic);
+        assert_eq!(c.doc.blocks[1].text.text, "字");
+        assert_eq!(c.doc.title.text, "字");
+        assert!(c.undo());
+        assert_eq!(xml(&c), original);
+        assert!(!c.undo());
     }
 
     #[test]

@@ -24,9 +24,24 @@ const INFO_W: f32 = 474.;
 
 /// Match a lowercase term using byte offsets into the original text.
 fn match_ranges<'a>(text: &'a str, lower: &'a str, term: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
-    let hay = if lower.len() == text.len() { lower } else { text };
-    hay.match_indices(term).map(|(i, m)| i..i + m.len())
-        .filter(|r| text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
+    let mut chars = text.char_indices();
+    let mut original = 0..0;
+    let mut lowered_end = 0;
+    let ascii = text.is_ascii();
+    lower.match_indices(term).map(move |(start, matched)| {
+        let end = start + matched.len();
+        if ascii { return start..end }
+        let mut advance = |offset| {
+            while lowered_end <= offset {
+                let (at, ch) = chars.next().expect("lowercase offset has a source character");
+                original = at..at + ch.len_utf8();
+                // Context-sensitive final sigma has the same width as lowercase sigma.
+                lowered_end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            }
+            original.clone()
+        };
+        advance(start).start..advance(end - 1).end
+    })
 }
 
 /// Body text from the block holding the first match, with about 16
@@ -36,8 +51,7 @@ fn snippet(body: &str, terms: &[&str]) -> Option<(String, Vec<Range<usize>>)> {
     let lower = body.to_lowercase();
     let m = terms.iter().filter_map(|term| match_ranges(body, &lower, term).next()).min_by_key(|r| r.start)?;
     let line_start = body[..m.start].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let before: Vec<(usize, char)> = body[line_start..m.start].char_indices().collect();
-    let cut = if before.len() > 16 { line_start + before[before.len() - 16].0 } else { line_start };
+    let cut = line_start + body[line_start..m.start].char_indices().rev().nth(15).map_or(0, |(i, _)| i);
     let mut text = String::from(if cut > line_start { "…" } else { "" });
     let mut chars = 0;
     for line in body[cut..].lines().map(str::trim_end).filter(|l| !l.trim().is_empty()) {
@@ -526,5 +540,18 @@ mod tests {
         assert!(s.starts_with("先出现词B"));
         let hits: Vec<_> = ranges.into_iter().map(|r| &s[r]).collect();
         assert_eq!(hits, ["词A", "词B"]);
+    }
+
+    #[test]
+    fn unicode_hits_keep_original_byte_ranges() {
+        let title = "İSTANBUL K ΟΣ";
+        let lower = title.to_lowercase();
+        for (query, original) in [("stanbul", "STANBUL"), ("i", "İ"), ("\u{307}", "İ"), ("k", "K"), ("ος", "ΟΣ")] {
+            let hit = super::match_ranges(title, &lower, query).next().unwrap();
+            assert_eq!(&title[hit], original);
+        }
+        let (text, hits) = snippet("Earlier paragraph\nİSTANBUL is here", &["stanbul"]).unwrap();
+        assert_eq!(text, "İSTANBUL is here");
+        assert_eq!(&text[hits[0].clone()], "STANBUL");
     }
 }

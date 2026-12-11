@@ -49,6 +49,7 @@ check-document-safety reopen
 key cmd-shift-z
 wait 800
 check-document-safety deleted-again
+check-document-safety restore-pending
 click 75 66
 wait 400
 filedrag 700 300 {incoming / 'FolderA'}|{incoming / 'FolderB'}|{incoming / 'Loose.md'}
@@ -70,12 +71,12 @@ subprocess.run([sys.executable, str(here / "run.py"), str(script), str(source), 
                check=True, timeout=60, env=dict(os.environ, FDL_NOBLINK="1"))
 log = (run / "log").read_text()
 assert "panicked" not in log, log
-for phase in ["preview", "imported", "delete", "deleted", "reopen", "deleted-again"]:
+for phase in ["preview", "imported", "delete", "deleted", "reopen", "deleted-again", "restore-pending"]:
     assert f"document-safety: {phase} checked" in log, log
 manifest = json.loads((run / "lib/quiet.json").read_text())
 notes = manifest["notes"]
 parents = {n["id"] for n in notes if n["title"] in {"FolderA", "FolderB", "FolderC", "FolderD"}}
-assert len(notes) == 11 and len(parents) == 4, notes
+assert len(notes) == 12 and len(parents) == 4, notes
 assert {n["parentId"] for n in notes if n["title"] == "Note"} == parents, notes
 assert {"Preview safety", "Loose", "SidebarLoose"} <= {n["title"] for n in notes}, notes
 assert any(t["title"] == "Imported safety" for t in manifest["trash"]), manifest

@@ -31,7 +31,8 @@ pub struct HistoryView {
     /// 仅看命名版本.
     pub named_only: bool,
     /// `+lines −lines` per snapshot, against the one before it.
-    pub delta: HashMap<String, (usize, usize)>,
+    delta: HashMap<String, Option<(usize, usize)>>,
+    delta_task: Option<Task<()>>,
     pub error: Option<String>,
     pub list_scroll: ScrollHandle,
     page: usize,
@@ -56,6 +57,16 @@ impl HistoryView {
             self.page = page;
             self.list_scroll.set_offset(Point::default());
         }
+    }
+
+    fn pending_deltas(&self) -> Vec<(String, String)> {
+        self.selected.iter().map(String::as_str)
+            .chain(self.page_versions().map(|v| v.name.as_str()).filter(|name| self.selected.as_deref() != Some(*name)))
+            .filter(|name| !self.delta.contains_key(*name))
+            .filter_map(|name| {
+                let index = self.versions.iter().position(|v| v.name == name)?;
+                Some((name.to_string(), self.versions.get(index + 1)?.name.clone()))
+            }).collect()
     }
 }
 
@@ -106,9 +117,10 @@ fn hhmm(secs: u64) -> String {
 }
 
 /// `+12 行 −3 行`, or the note that this is the earliest snapshot.
-fn delta_text(name: &str, delta: &HashMap<String, (usize, usize)>) -> String {
-    match delta.get(name).copied() {
-        None => crate::settings::tr("最早的一份", "Earliest").to_string(),
+fn delta_text(name: &str, h: &HistoryView) -> String {
+    match h.delta.get(name).copied().flatten() {
+        None if h.versions.last().is_some_and(|v| v.name == name) => crate::settings::tr("最早的一份", "Earliest").to_string(),
+        None => "—".into(),
         // Same line count, different text (a rewrite inside one line): the
         // version exists, it just cannot be summarised in lines.
         Some((0, 0)) => crate::settings::tr("与上一份同行数", "Same length").to_string(),
@@ -122,13 +134,6 @@ impl Workspace {
     pub fn open_history(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.flush(cx) { return }
         let versions = self.store.history_versions(id);
-        let mut delta = HashMap::new();
-        for (i, v) in versions.iter().enumerate() {
-            let Some(older) = versions.get(i + 1) else { continue };
-            if let Ok(lines) = self.store.version_diff(id, &v.name, Some(&older.name)) {
-                delta.insert(v.name.clone(), fdl_core::diff::counts(&lines));
-            }
-        }
         let first = versions.first().map(|v| v.name.clone());
         self.history = Some(HistoryView {
             id: id.to_string(),
@@ -136,7 +141,8 @@ impl Workspace {
             selected: None,
             marks: true,
             named_only: false,
-            delta,
+            delta: HashMap::new(),
+            delta_task: None,
             error: None,
             list_scroll: ScrollHandle::new(),
             page: 0,
@@ -154,6 +160,33 @@ impl Workspace {
         }
     }
 
+    fn queue_history_deltas(&mut self, cx: &mut Context<Self>) {
+        let Some(h) = self.history.as_mut() else { return };
+        h.delta_task = None;
+        let pending = h.pending_deltas();
+        if pending.is_empty() { return }
+        let root = self.store.library_root();
+        let id = h.id.clone();
+        let trashed = self.trash_document;
+        h.delta_task = Some(cx.spawn(async move |this, cx| {
+            for (name, older) in pending {
+                let (name, delta) = cx.background_executor().spawn({
+                    let (root, id) = (root.clone(), id.clone());
+                    async move {
+                        let delta = crate::store::Store::version_counts_at(&root, &id, &name, &older, trashed).ok();
+                        (name, delta)
+                    }
+                }).await;
+                if this.update(cx, |w, cx| {
+                    if let Some(h) = w.history.as_mut() {
+                        h.delta.insert(name, delta);
+                        cx.notify();
+                    }
+                }).is_err() { break }
+            }
+        }));
+    }
+
     /// Show a snapshot in the page, read-only. The first call remembers what
     /// the editor held so 返回当前 can put it back untouched.
     pub fn preview_version(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -165,7 +198,10 @@ impl Workspace {
         let previous = h.versions.get(index + 1).map(|v| v.name.clone());
         let doc = match self.store.version_document(&id, name) {
             Ok(d) => d,
-            Err(e) => return self.set_history_error(e.to_string(), cx),
+            Err(e) => {
+                self.queue_history_deltas(cx);
+                return self.set_history_error(e.to_string(), cx);
+            }
         };
         // Marks must come from *this* parse: block ids are minted per parse,
         // so a separately parsed copy would tint nothing.
@@ -198,6 +234,7 @@ impl Workspace {
             h.selected = Some(name.to_string());
             h.error = None;
         }
+        self.queue_history_deltas(cx);
         cx.notify();
     }
 
@@ -268,6 +305,7 @@ impl Workspace {
             h.page = 0;
             h.list_scroll.set_offset(Point::default());
         }
+        self.queue_history_deltas(cx);
         cx.notify();
     }
 
@@ -276,6 +314,7 @@ impl Workspace {
         let page = if next { h.page + 1 } else { h.page.saturating_sub(1) };
         self.finish_version_rename(true, window, cx);
         if let Some(h) = self.history.as_mut() { h.set_page(page); }
+        self.queue_history_deltas(cx);
         cx.notify();
     }
 
@@ -301,13 +340,6 @@ impl Workspace {
         let id = h.id.clone();
         let keep = h.selected.clone();
         let versions = self.store.history_versions(&id);
-        let mut delta = HashMap::new();
-        for (i, v) in versions.iter().enumerate() {
-            let Some(older) = versions.get(i + 1) else { continue };
-            if let Ok(lines) = self.store.version_diff(&id, &v.name, Some(&older.name)) {
-                delta.insert(v.name.clone(), fdl_core::diff::counts(&lines));
-            }
-        }
         // Only follow a version if the page was already showing one: 保存当前
         // 版本 from the live document must leave the user on the live document.
         let was_previewing = self.preview.is_some();
@@ -316,7 +348,7 @@ impl Workspace {
             .or_else(|| was_previewing.then(|| versions.first().map(|v| v.name.clone())).flatten());
         if let Some(h) = self.history.as_mut() {
             h.versions = versions;
-            h.delta = delta;
+            h.delta.clear();
             h.error = None;
             h.set_page(h.page);
         }
@@ -326,21 +358,24 @@ impl Workspace {
                 // The last version went away: the page must not stay on it.
                 if was_previewing { self.exit_preview(cx) }
                 if let Some(h) = self.history.as_mut() { h.selected = None }
+                self.queue_history_deltas(cx);
                 cx.notify();
             }
         }
     }
 
     pub fn restore_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.trash_document { return }
+        if self.trash_document || self.store.file_task_busy() { return }
         let Some((id, name)) = self.history.as_ref().and_then(|h| h.selected.clone().map(|n| (h.id.clone(), n))) else { return };
-        let doc = match self.store.restore_version(&id, &name) {
+        let live = self.preview.as_ref().filter(|_| self.unsaved).map(|preview| &preview.core.doc);
+        let doc = match self.store.restore_version(&id, &name, live) {
             Ok(d) => d,
             Err(e) => return self.set_history_error(crate::settings::diagnostic(&e.to_string()), cx),
         };
         self.close_history(cx);
         if let Some(ed) = &self.editor {
             ed.update(cx, |e, cx| e.receive_document(&Core::new(doc), cx));
+            self.refresh_parked_tabs(&id, ed, cx);
         }
         self.unsaved = false;
         self.status = crate::app::SaveStatus::Saved;
@@ -419,6 +454,7 @@ impl Workspace {
             if let Some(v) = h.versions.iter_mut().find(|v| v.name == r.name) { v.label = label; }
             h.set_page(h.page);
         }
+        self.queue_history_deltas(cx);
         window.focus(&self.focus);
         cx.notify();
     }
@@ -438,7 +474,7 @@ impl Workspace {
             Some(label) => crate::localized_format!("正在查看「{}」· {}", "Viewing \u{201c}{}\u{201d} · {}", label, when),
             None => crate::localized_format!("正在查看 {} 的版本", "Viewing the version from {}", when),
         };
-        let (added, removed) = v.and_then(|v| h.delta.get(&v.name).copied()).unwrap_or((0, 0));
+        let counts = v.and_then(|v| h.delta.get(&v.name).copied().flatten());
         let has_marks = h.versions.iter().position(|x| x.name == p.name).is_some_and(|i| i + 1 < h.versions.len());
         let on = h.marks && has_marks;
         Some(
@@ -446,8 +482,9 @@ impl Workspace {
                 .bg(theme::ca(crate::theme::craft::O50, 0.6))
                 .border_b_1().border_color(Theme::line_divider())
                 .child(div().id("history-version-title").flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).text_color(Theme::text()).child(title.clone()).tip(&title, None))
-                .child(div().flex_none().text_size(px(11.)).text_color(Theme::text_caption())
-                    .child(crate::localized_format!("+{} 行 −{} 行", "+{} −{} lines", added, removed)))
+                .children(counts.or_else(|| (!has_marks).then_some((0, 0))).map(|(added, removed)| div().flex_none()
+                    .text_size(px(11.)).text_color(Theme::text_caption())
+                    .child(crate::localized_format!("+{} 行 −{} 行", "+{} −{} lines", added, removed))))
                 .child(
                     div().id("history-marks").flex_none().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(6.))
                         .when(on, |d| d.bg(Theme::primary_fill_1()).text_color(Theme::primary()))
@@ -484,7 +521,7 @@ impl Workspace {
             let name = v.name.clone();
             let on = selected.as_deref() == Some(name.as_str());
             let group = format!("hrow-{i}");
-            let delta = delta_text(&name, &h.delta);
+            let delta = delta_text(&name, h);
             let label = v.label.clone();
             let editing = renaming.as_ref().is_some_and(|(n, _)| n == &name);
             let field = renaming.as_ref().filter(|(n, _)| n == &name).map(|(_, f)| f.clone());
@@ -632,15 +669,22 @@ mod tests {
             marks: true,
             named_only: false,
             delta: HashMap::new(),
+            delta_task: None,
             error: None,
             list_scroll: ScrollHandle::new(),
             page: 0,
         };
         assert_eq!(history.page_count(), 3);
         assert_eq!(history.page_versions().count(), PAGE_SIZE);
+        let first_page = history.pending_deltas();
+        assert_eq!(first_page.len(), PAGE_SIZE);
+        assert_eq!(first_page.last().unwrap(), &("9".into(), "10".into()));
+        history.delta.insert("9".into(), Some((2, 1)));
+        assert_eq!(history.pending_deltas().len(), PAGE_SIZE - 1);
         history.set_page(2);
         assert_eq!(history.page_versions().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["20"]);
         assert_eq!(history.selected.as_deref(), Some("git:commit"));
+        assert_eq!(history.pending_deltas(), [("git:commit".into(), "1".into())]);
 
         history.named_only = true;
         history.set_page(0);

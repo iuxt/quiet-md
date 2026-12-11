@@ -84,11 +84,9 @@ impl LibraryRepo {
         if !managed_asset(source) { return Ok(None) }
         let file = safe_path(&self.root, source)?;
         if !file.try_exists()? { return Ok(None) }
-        let bytes = crate::store::read_bounded(&file, crate::store::EXPORT_FILE_LIMIT)?;
-        Ok(Some(match Pointer::parse(&bytes)? {
-            Some(p) => { let uri = p.drawing_source(); (p, uri) },
-            None => (Pointer::of(&bytes), source.to_string()),
-        }))
+        let (pointer, placeholder) = Pointer::inspect(&mut std::fs::File::open(file)?)?;
+        let uri = if placeholder { pointer.drawing_source() } else { source.to_string() };
+        Ok(Some((pointer, uri)))
     }
 
     pub fn change_preview(&self, path: &str) -> Result<ChangePreview> {

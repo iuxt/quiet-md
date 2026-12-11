@@ -4,10 +4,10 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::{Path, PathBuf}};
+use std::{collections::BTreeMap, fs::File, io::{self, Read, Seek, Write}, path::{Path, PathBuf}};
 
 const VERSION: &str = "version https://git-lfs.github.com/spec/v1\n";
-const LIMIT: u64 = crate::store::EXPORT_FILE_LIMIT;
+const POINTER_LIMIT: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pointer { pub oid: String, pub size: u64 }
@@ -18,30 +18,53 @@ impl Pointer {
     pub fn text(&self) -> String { format!("{VERSION}oid sha256:{}\nsize {}\n", self.oid, self.size) }
     pub(super) fn from_parts(oid: &str, size: u64) -> Result<Self> {
         ensure!(oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "无效的 LFS 对象标识");
-        ensure!(size <= LIMIT, "LFS 指针格式无效或文件超过 256 MiB");
         Ok(Self { oid: oid.to_string(), size })
     }
-    // The renderer reads the scene itself. Only load the whole file here if it is a pointer.
+    // A working file can be either original bytes or an LFS placeholder.
     pub(super) fn placeholder(path: &Path) -> Result<Option<Self>> {
-        use std::io::Read;
-        let file = std::fs::File::open(path)?;
-        ensure!(file.metadata()?.len() <= LIMIT, "文件过大，无法对比");
+        Self::read_placeholder(&mut File::open(path)?)
+    }
+    fn read_placeholder(file: &mut File) -> Result<Option<Self>> {
         let mut prefix = Vec::new();
         file.take(VERSION.len() as u64).read_to_end(&mut prefix)?;
         if prefix != VERSION.as_bytes() { return Ok(None) }
-        Self::parse(&crate::store::read_bounded(path, LIMIT)?)
+        file.take((POINTER_LIMIT + 1 - VERSION.len()) as u64).read_to_end(&mut prefix)?;
+        Self::parse(&prefix)
+    }
+    pub(super) fn inspect(file: &mut File) -> Result<(Self, bool)> {
+        if let Some(pointer) = Self::read_placeholder(file)? { return Ok((pointer, true)) }
+        file.rewind()?;
+        let mut digest = Sha256::new();
+        let size = io::copy(file, &mut digest)?;
+        Ok((Self { oid: format!("{:x}", digest.finalize()), size }, false))
     }
     pub fn parse(bytes: &[u8]) -> Result<Option<Self>> {
         if !bytes.starts_with(VERSION.as_bytes()) { return Ok(None) }
+        ensure!(bytes.len() <= POINTER_LIMIT, "LFS 指针格式无效");
         let text = std::str::from_utf8(bytes)?;
         let mut lines = text.lines();
         lines.next();
         let oid = lines.next().and_then(|s| s.strip_prefix("oid sha256:")).unwrap_or("");
         let size: u64 = lines.next().and_then(|s| s.strip_prefix("size ")).context("无效的 LFS 文件大小")?.parse()?;
-        ensure!(lines.next().is_none(), "LFS 指针格式无效或文件超过 256 MiB");
+        ensure!(lines.next().is_none(), "LFS 指针格式无效");
         Ok(Some(Self::from_parts(oid, size)?))
     }
-    fn verify(&self, bytes: &[u8]) -> Result<()> { ensure!(*self == Self::of(bytes), "LFS 文件大小或 SHA-256 校验失败"); Ok(()) }
+    fn copy_verified(&self, source: impl Read, out: &mut impl Write) -> Result<()> {
+        let mut source = source.take(self.size.saturating_add(1));
+        let mut digest = Sha256::new();
+        let mut size = 0;
+        let mut buf = [0; 64 * 1024];
+        loop {
+            let n = source.read(&mut buf)?;
+            if n == 0 { break }
+            size += n as u64;
+            ensure!(size <= self.size, "LFS 文件大小或 SHA-256 校验失败");
+            digest.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+        }
+        ensure!(size == self.size && format!("{:x}", digest.finalize()) == self.oid, "LFS 文件大小或 SHA-256 校验失败");
+        Ok(())
+    }
 }
 
 pub struct Lfs { objects: PathBuf }
@@ -49,43 +72,38 @@ pub struct Lfs { objects: PathBuf }
 impl Lfs {
     pub fn new(git_dir: &Path) -> Self { Self { objects: git_dir.join("lfs/objects") } }
     fn path(&self, pointer: &Pointer) -> PathBuf { self.objects.join(&pointer.oid[..2]).join(&pointer.oid[2..4]).join(&pointer.oid) }
+    #[cfg(test)]
     pub fn store(&self, bytes: &[u8]) -> Result<Pointer> {
-        ensure!(bytes.len() as u64 <= LIMIT, "LFS 文件超过 256 MiB");
         let pointer = Pointer::of(bytes);
-        let path = self.path(&pointer);
-        if self.read(&pointer).is_err() {
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            crate::store::write_atomic(&path, bytes)?;
-        }
+        self.store_from(&pointer, bytes)?;
         Ok(pointer)
     }
-    pub fn read(&self, pointer: &Pointer) -> Result<Vec<u8>> {
-        self.read_bounded(pointer, LIMIT)
+    pub(super) fn store_from(&self, pointer: &Pointer, source: impl Read) -> Result<()> {
+        if self.copy_to(pointer, &mut io::sink()).is_ok() { return Ok(()) }
+        let path = self.path(pointer);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        crate::store::write_atomic_with(&path, |out| pointer.copy_verified(source, out), || Ok(()))
     }
+    #[cfg(test)]
+    pub fn read(&self, pointer: &Pointer) -> Result<Vec<u8>> { self.read_bounded(pointer, crate::store::EXPORT_FILE_LIMIT) }
+
     pub fn read_bounded(&self, pointer: &Pointer, limit: u64) -> Result<Vec<u8>> {
         ensure!(pointer.size <= limit, "文件超过导出大小限制");
-        let bytes = crate::store::read_bounded(&self.path(pointer), limit.min(LIMIT))?;
-        pointer.verify(&bytes)?;
+        let mut bytes = Vec::new();
+        self.copy_to(pointer, &mut bytes)?;
         Ok(bytes)
     }
 
-    pub(super) fn copy_to(&self, pointer: &Pointer, out: &mut impl std::io::Write) -> Result<()> {
-        use std::io::Read;
-        let file = std::fs::File::open(self.path(pointer))?;
-        let mut file = file.take(pointer.size + 1);
-        let mut digest = Sha256::new();
-        let mut size = 0;
-        let mut buf = [0; 64 * 1024];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 { break }
-            size += n as u64;
-            ensure!(size <= pointer.size, "LFS 文件大小或 SHA-256 校验失败");
-            digest.update(&buf[..n]);
-            out.write_all(&buf[..n])?;
+    pub(super) fn copy_to(&self, pointer: &Pointer, out: &mut impl Write) -> Result<()> {
+        pointer.copy_verified(File::open(self.path(pointer))?, out)
+    }
+
+    pub(super) fn materialize(&self, pointer: &Pointer, path: &Path) -> Result<()> {
+        if File::open(path).is_ok_and(|file| pointer.copy_verified(file, &mut io::sink()).is_ok()) {
+            return self.copy_to(pointer, &mut io::sink());
         }
-        ensure!(size == pointer.size && format!("{:x}", digest.finalize()) == pointer.oid, "LFS 文件大小或 SHA-256 校验失败");
-        Ok(())
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        crate::store::write_atomic_with(path, |out| self.copy_to(pointer, out), || Ok(()))
     }
 
     pub fn transfer(&self, config: &Config, git_config: &git2::Config, pointers: &[Pointer], upload: bool, auth: &Auth) -> Result<()> {
@@ -94,8 +112,12 @@ impl Lfs {
             let repo = git2::Repository::open(path)?;
             let other = Self::new(repo.path());
             for p in pointers {
-                if upload { other.store(&self.read(p)?)?; }
-                else if self.copy_to(p, &mut std::io::sink()).is_err() { self.store(&other.read(p)?)?; }
+                if upload {
+                    if other.copy_to(p, &mut io::sink()).is_ok() { self.copy_to(p, &mut io::sink())?; }
+                    else { other.store_from(p, File::open(self.path(p))?)?; }
+                } else if self.copy_to(p, &mut io::sink()).is_err() {
+                    self.store_from(p, File::open(other.path(p))?)?;
+                }
             }
             return Ok(());
         }
@@ -124,11 +146,13 @@ impl Lfs {
                 if let Some(error) = object.error { bail!("LFS 对象传输失败（{}）：{}", error.code, error.message) }
                 if upload {
                     if let Some(action) = object.actions.get("upload") {
-                        let bytes = self.read(pointer)?;
+                        let mut file = File::open(self.path(pointer))?;
+                        pointer.copy_verified(&mut file, &mut io::sink())?;
+                        file.rewind()?;
                         let agent = transport::http_agent(config, git_config, &action.href)?;
                         let mut request = agent.put(&action.href).header("Content-Type", "application/octet-stream");
                         for (key, value) in &action.header { request = request.header(key, value); }
-                        request.send(&bytes[..]).context("上传 LFS 对象失败")?;
+                        request.send(file).context("上传 LFS 对象失败")?;
                         if let Some(verify) = object.actions.get("verify") {
                             let agent = transport::http_agent(config, git_config, &verify.href)?;
                             let mut request = agent.post(&verify.href).header("Accept", "application/vnd.git-lfs+json");
@@ -141,9 +165,8 @@ impl Lfs {
                     let agent = transport::http_agent(config, git_config, &action.href)?;
                     let mut request = agent.get(&action.href);
                     for (key, value) in &action.header { request = request.header(key, value); }
-                    let bytes = request.call()?.body_mut().with_config().limit(pointer.size + 1).read_to_vec()?;
-                    pointer.verify(&bytes)?;
-                    self.store(&bytes)?;
+                    let mut response = request.call()?;
+                    self.store_from(pointer, response.body_mut().with_config().limit(pointer.size.saturating_add(1)).reader())?;
                 }
             }
         }
@@ -227,5 +250,11 @@ mod tests {
         assert_eq!(download.read(&pointer).unwrap(), b"versioned picture");
         worker.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pointers_describe_objects_larger_than_the_export_read_limit() {
+        let pointer = Pointer { size: 257 * 1024 * 1024, ..Pointer::of(b"example") };
+        assert_eq!(Pointer::parse(pointer.text().as_bytes()).unwrap(), Some(pointer));
     }
 }

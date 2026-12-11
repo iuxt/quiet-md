@@ -327,6 +327,25 @@ impl RichText {
         *self = out;
     }
 
+    /// Replace ordered, nonoverlapping matches in one pass through the runs.
+    pub(crate) fn replace_matches(&mut self, ranges: impl Iterator<Item = Range<usize>>, with: &str, keep_marks: bool) {
+        let mut ranges = ranges.peekable();
+        let mut out = RichText { text: String::with_capacity(self.len()), runs: Vec::new() };
+        let mut replaced_until = 0;
+        for (span, marks) in self.spans() {
+            let mut written = span.start.max(replaced_until).min(span.end);
+            while let Some(hit) = ranges.next_if(|hit| hit.start < span.end) {
+                out.push(&self.text[written..hit.start], marks.clone());
+                let replacement_marks = if keep_marks { Marks { inline: None, ..marks.clone() } } else { Marks::default() };
+                out.push(with, replacement_marks);
+                replaced_until = hit.end;
+                written = hit.end.min(span.end);
+            }
+            out.push(&self.text[written..span.end], marks.clone());
+        }
+        *self = out;
+    }
+
     pub fn insert_plain(&mut self, offset: usize, s: &str, marks: Marks) {
         let mut ins = RichText::default();
         ins.push(s, marks);
@@ -433,6 +452,26 @@ pub struct Table {
 impl Table {
     pub const DEFAULT_WIDTH: f32 = 100.;
     pub const MIN_WIDTH: f32 = 50.;
+    pub(crate) const MAX_ROWS: usize = 16_384;
+    pub(crate) const MAX_COLUMNS: usize = 512;
+    const MAX_SLOTS: usize = 262_144;
+    pub const SIZE_ERROR: &str = "DocxXML 表格超过大小限制";
+
+    pub(crate) fn fits(rows: usize, cols: usize) -> bool {
+        rows <= Self::MAX_ROWS && cols <= Self::MAX_COLUMNS && rows.max(1) * cols.max(1) <= Self::MAX_SLOTS
+    }
+
+    pub fn check_blocks(blocks: &[Block]) -> anyhow::Result<()> {
+        for block in blocks {
+            if let BlockKind::Table(table) = &block.kind {
+                let cols = table.rows.iter().map(Vec::len).max().unwrap_or(0).max(table.ncols());
+                anyhow::ensure!(Self::fits(table.rows.len(), cols), Self::SIZE_ERROR);
+                for cell in table.rows.iter().flatten() { Self::check_blocks(&cell.blocks)?; }
+            }
+            Self::check_blocks(&block.children)?;
+        }
+        Ok(())
+    }
 
     pub fn ncols(&self) -> usize {
         self.col_widths.len()

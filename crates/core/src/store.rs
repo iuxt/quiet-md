@@ -297,6 +297,8 @@ impl Drop for WriteLock {
 #[derive(Default)]
 struct Batch { lock: Option<WriteLock>, depth: u32, index: std::cell::Cell<bool>, dirs: std::cell::RefCell<Vec<PathBuf>> }
 
+enum DocWrite<'a> { Save, Restore(Option<&'a Document>) }
+
 pub const INTERNAL: &str = ".quiet";
 pub const IMAGE: &str = "Images";
 pub const FILES: &str = "Files";
@@ -923,19 +925,20 @@ impl Store {
             let order = self.new_child_order(parent)?;
             self.index.insert(id.to_string(), Meta { created: t, modified: t, rel, order, name: Some(doc.title.text.clone()), parent: parent.map(str::to_string), ..Default::default() });
         }
-        let r = self.write_doc(id, doc, false);
+        let r = self.write_doc(id, doc, DocWrite::Save);
         if r.is_err() && new { self.index.remove(id); }
         r
     }
 
-    fn write_doc(&mut self, id: &str, doc: &Document, restoring: bool) -> Result<(Meta, Option<Document>)> {
+    fn write_doc(&mut self, id: &str, doc: &Document, mode: DocWrite<'_>) -> Result<(Meta, Option<Document>)> {
+        crate::model::Table::check_blocks(&doc.blocks)?;
         if let Some(meta) = self.index.get(id)
             && let Some(expected) = self.loaded_titles.borrow().get(id) {
             let current = meta.name.as_deref().unwrap_or_default();
             anyhow::ensure!(current == expected || current == doc.title.text.trim(), "文档标题已被另一个实例修改，请重新载入磁盘版本");
         }
         let disk = std::fs::read_to_string(self.path(id));
-        let disk = if restoring { Some(disk?) } else { disk.ok() };
+        let disk = if matches!(mode, DocWrite::Restore(_)) { Some(disk?) } else { disk.ok() };
         let owned = self.with_owned_assets(id, doc)?;
         let doc = owned.as_ref();
         let xml = self.serialize_doc(id, doc);
@@ -944,13 +947,21 @@ impl Store {
             anyhow::ensure!(disk == previous.as_str() || disk == xml, "文档已被另一个实例修改，未覆盖磁盘内容。请另存副本或重新载入磁盘版本");
         }
         let same = disk.as_deref() == Some(xml.as_str());
-        let mut restore_backup = None;
+        let restore_backup = if let DocWrite::Restore(live) = mode {
+            let live = if let Some(live) = live {
+                crate::model::Table::check_blocks(&live.blocks)?;
+                let live = self.with_owned_assets(id, live)?;
+                Some(self.serialize_doc(id, live.as_ref()))
+            } else { None };
+            let previous = live.as_deref().filter(|s| *s != xml).or_else(|| disk.as_deref().filter(|_| !same));
+            if let Some(previous) = previous {
+                anyhow::ensure!(previous.len() as u64 <= crate::versions::LIBRARY_BUDGET, "正文超过版本历史大小限制，无法备份当前版本");
+                crate::versions::write_snapshot(&self.history_base(), id, previous, crate::time::now_ms(), true)?
+            } else { None }
+        } else { None };
         if !same {
-            if restoring && let Some(previous) = disk.as_deref() {
-                restore_backup = crate::versions::write_snapshot(&self.history_base(), id, previous, crate::time::now_ms(), true)?;
-            }
             self.write_file(&self.path(id), xml.as_bytes())?;
-            if !restoring && let Some(previous) = disk.as_deref() {
+            if matches!(mode, DocWrite::Save) && let Some(previous) = disk.as_deref() {
                 let limit = self.settings().history_limit();
                 if let Err(e) = crate::versions::snapshot(&self.history_base(), id, previous, crate::time::now_ms(), limit, false) {
                     self.warnings.push(format!("保存版本历史失败：{e}"));
@@ -960,20 +971,21 @@ impl Store {
         self.loaded.borrow_mut().insert(id.to_string(), if same { disk.unwrap_or(xml) } else { xml }.into());
         let title = doc.title.text.trim().to_string();
         let owned = match owned { std::borrow::Cow::Owned(doc) => Some(doc), std::borrow::Cow::Borrowed(_) => None };
-        if same && self.index.get(id).and_then(|m| m.name.as_deref()) == Some(title.as_str()) {
-            return Ok((self.index.get(id).cloned().context("文档不存在")?, owned));
+        let meta = self.index.get_mut(id).context("文档不存在")?;
+        let changed = !same || meta.name.as_deref() != Some(title.as_str());
+        if changed {
+            meta.name = Some(title);
+            meta.modified = now();
         }
-        let m = self.index.get_mut(id).context("文档不存在")?;
-        m.name = Some(title);
-        let t = now();
-        m.modified = t;
-        let m = m.clone();
-        self.save_index()?;
+        let meta = meta.clone();
+        if changed {
+            self.save_index()?;
+            if let Some(title) = &meta.name { self.loaded_titles.borrow_mut().insert(id.to_string(), title.clone()); }
+        }
         if let Some(backup) = restore_backup {
             crate::versions::prune(&self.history_base(), id, &backup, self.settings().history_limit());
         }
-        if let Some(title) = &m.name { self.loaded_titles.borrow_mut().insert(id.to_string(), title.clone()); }
-        Ok((m, owned))
+        Ok((meta, owned))
     }
 
     pub fn create(&mut self) -> Result<(String, Document)> {
@@ -1126,6 +1138,7 @@ impl Store {
 
     /// Import a parsed document with a fresh UUID, resolving assets from its source directory.
     pub fn import_document(&mut self, id: &str, doc: &Document, source_dir: Option<&Path>, parent: Option<&str>) -> Result<()> {
+        crate::model::Table::check_blocks(&doc.blocks)?;
         let _lock = self.begin_write()?;
         self.validate_parent(None, parent)?;
         anyhow::ensure!(!self.index.contains_key(id) && !self.trash.contains_key(id), "文档 UUID 已存在");
@@ -1166,8 +1179,18 @@ impl Store {
     pub fn versions(&self, id: &str) -> Vec<crate::versions::Version> { crate::versions::list(&self.history_base(), id, self.trash.contains_key(id)) }
 
     pub fn version_text(&self, id: &str, name: &str) -> Result<String> {
-        if let Some(commit) = git_store::git_commit_name(name) { return crate::git::LibraryRepo::open(&self.root)?.revision(commit, id); }
-        crate::versions::read(&self.history_base(), id, name, self.trash.contains_key(id))
+        Self::version_text_at(&self.root, id, name, self.trash.contains_key(id))
+    }
+
+    fn version_text_at(root: &Path, id: &str, name: &str, trashed: bool) -> Result<String> {
+        if let Some(commit) = git_store::git_commit_name(name) { return crate::git::LibraryRepo::open(root)?.revision(commit, id); }
+        crate::versions::read(&root.join(INTERNAL), id, name, trashed)
+    }
+
+    pub fn version_counts_at(root: &Path, id: &str, name: &str, older: &str, trashed: bool) -> Result<(usize, usize)> {
+        let a = Self::version_text_at(root, id, name, trashed)?;
+        let b = Self::version_text_at(root, id, older, trashed)?;
+        Ok(crate::diff::line_counts(&b, &a))
     }
 
     pub fn delete_version(&self, id: &str, name: &str) -> Result<()> { crate::versions::remove(&self.history_base(), id, name, self.trash.contains_key(id)) }
@@ -1209,12 +1232,16 @@ impl Store {
 
     /// Restore under the save lock, protecting the previous body before replacement.
     pub fn restore_version(&mut self, id: &str, name: &str) -> Result<Document> {
+        self.restore_version_with_live(id, name, None)
+    }
+
+    pub fn restore_version_with_live(&mut self, id: &str, name: &str, live: Option<&Document>) -> Result<Document> {
         let _lock = self.begin_write()?;
         anyhow::ensure!(!self.trash.contains_key(id), "回收站文档恢复后才能编辑");
         anyhow::ensure!(self.index.contains_key(id), "文档不存在");
         let doc = if let Some(commit) = git_store::git_commit_name(name) { self.git_version_document(id, commit, false)? }
             else { self.version_document(id, name)? };
-        let (_, owned) = self.write_doc(id, &doc, true)?;
+        let (_, owned) = self.write_doc(id, &doc, DocWrite::Restore(live))?;
         Ok(owned.unwrap_or(doc))
     }
 
@@ -1389,6 +1416,42 @@ mod tests {
         assert_eq!(store.restore_version(&id, &name).unwrap().plain_text(), "selected");
         assert_eq!(store.load(&id).unwrap().plain_text(), "selected");
         assert!(store.version_text(&id, &store.versions(&id)[0].name).unwrap().contains("external"));
+    }
+
+    #[test]
+    fn restore_preserves_the_pending_body_even_when_the_disk_body_is_unchanged() {
+        let lib = Lib::new("restore-live");
+        let mut store = lib.open();
+        let mut settings = store.settings(); settings.history_limit = Some(1); store.save_settings(&settings).unwrap();
+        let id = store.create_from(&doc_with("note", "selected")).unwrap();
+        assert!(store.save_version_now(&id).unwrap());
+        let name = store.versions(&id)[0].name.clone();
+        let live = doc_with("pending title", "unsaved edit");
+        assert_eq!(store.restore_version_with_live(&id, &name, Some(&live)).unwrap().plain_text(), "selected");
+        assert_eq!(store.load(&id).unwrap().plain_text(), "selected");
+        let versions = store.versions(&id);
+        assert_eq!(versions.len(), 1);
+        let backup = store.version_document(&id, &versions[0].name).unwrap();
+        assert_eq!(backup.title.text, "pending title");
+        assert_eq!(backup.plain_text(), "unsaved edit");
+    }
+
+    #[test]
+    fn importing_and_saving_an_oversized_table_preserves_the_library() {
+        use crate::model::Table;
+        let lib = Lib::new("oversized-table");
+        let mut store = lib.open();
+        let id = store.create_from(&doc_with("note", "original")).unwrap();
+        let original = store.load_for_edit(&id, false).unwrap();
+        let columns = Table::MAX_COLUMNS + 1;
+        let table = format!("|{}|\n|{}|\n", vec!["header"; columns].join("|"), vec!["---"; columns].join("|"));
+        let oversized = crate::markdown::parse_file(&table, "Wide table", None);
+        assert_eq!(store.save(&id, &oversized).unwrap_err().to_string(), Table::SIZE_ERROR);
+        let new_id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(store.import_document(&new_id, &oversized, None, None).unwrap_err().to_string(), Table::SIZE_ERROR);
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.load(&id).unwrap().plain_text(), original.plain_text());
+        assert!(store.versions(&id).is_empty());
     }
 
     #[test]

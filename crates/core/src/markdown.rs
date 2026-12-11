@@ -171,7 +171,9 @@ impl<'a> Writer<'a> {
         }
         let dir = self.opts.assets.filter(|_| file.src_kind == "path")?;
         let link = self.image(&file.src, dir);
-        (!link.is_empty()).then(|| link.replace(' ', "%20").replace(')', "%29").replace('(', "%28"))
+        (!link.is_empty()).then(|| {
+            if link.contains("://") || link.starts_with("data:") { link_target(&link) } else { asset_link_target(&link) }
+        })
     }
 
     fn text_link(&mut self, link: &str) -> Option<String> {
@@ -660,8 +662,8 @@ mod tests {
     fn inline_attachments_export_links_and_copies_including_tables() {
         let root = std::env::temp_dir().join(format!("quiet-export-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("Files")).unwrap();
-        std::fs::write(root.join("Files/report (1).pdf"), b"pdf").unwrap();
-        let file = FileBlock { src_kind: "path".into(), src: "Files/report (1).pdf".into(), name: "Report [1]".into(), view: FileView::Card };
+        std::fs::write(root.join("Files/report #(1)%.pdf"), b"pdf").unwrap();
+        let file = FileBlock { src_kind: "path".into(), src: "Files/report #(1)%.pdf".into(), name: "Report [1]".into(), view: FileView::Card };
         let mut text = RichText::plain("before ");
         text.push("\u{fffc}", Marks { inline: Some(crate::docxml::to_inline(InlineKind::File(file))), ..Default::default() });
         text.push(" after", Marks::default());
@@ -671,7 +673,7 @@ mod tests {
         let out = export(&doc, &Options { assets: Some("out.assets"), library_root: Some(&root), ..Default::default() });
         assert_eq!(out.files.len(), 1);
         assert_eq!(out.missing, 0);
-        assert_eq!(out.text.matches("[Report \\[1\\]](out.assets/report%20%281%29.pdf)").count(), 2);
+        assert_eq!(out.text.matches("[Report \\[1\\]](out.assets/report%20%23%281%29%25.pdf)").count(), 2);
         let plain = export(&doc, &Options { library_root: Some(&root), ..Default::default() });
         assert!(plain.files.is_empty());
         assert!(!plain.text.contains("out.assets"));
